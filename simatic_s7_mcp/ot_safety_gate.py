@@ -33,12 +33,203 @@ import os
 import random
 import re
 import secrets
+import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from .autonomous_pipeline import compute_project_fingerprint, parse_block_identifier
 from .verification_studio import VirtualS7PLC
+
+
+# ============================================================================
+# 0. PURE-PYTHON RFC 8032 ED25519 ASYMMETRIC SIGNATURES (ZERO EXTERNAL DEPS)
+# ============================================================================
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_K = (2 * _ED25519_D) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_ID = (0, 1, 1, 0)
+
+
+def _ed_xrecover(y: int, sign_bit: Optional[int] = None) -> int:
+    p = _ED25519_P
+    u = (y * y - 1) % p
+    v = (_ED25519_D * y * y + 1) % p
+    x = (u * pow(v, 3, p) * pow((u * pow(v, 7, p)) % p, (p - 5) // 8, p)) % p
+    vx2 = (v * x * x) % p
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % p:
+        x = (x * _ED25519_I) % p
+    else:
+        raise ValueError("Invalid Ed25519 point (not on twisted Edwards curve).")
+    if sign_bit is not None:
+        if x == 0 and sign_bit == 1:
+            raise ValueError("Invalid non-canonical Ed25519 point.")
+        if (x & 1) != sign_bit:
+            x = p - x
+    elif x & 1:
+        x = p - x
+    return x
+
+
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed_xrecover(_ED25519_BY)
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+
+
+def _ed_add(p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    p = _ED25519_P
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (t1 * _ED25519_K * t2) % p
+    d = (z1 * 2 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed_double(p1: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    p = _ED25519_P
+    x1, y1, z1, _ = p1
+    a = (x1 * x1) % p
+    b = (y1 * y1) % p
+    c = (2 * z1 * z1) % p
+    h = (a + b) % p
+    e = (h - ((x1 + y1) * (x1 + y1)) % p) % p
+    g = (a - b) % p
+    f = (c + g) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed_scalarmult(pt: Tuple[int, int, int, int], e: int) -> Tuple[int, int, int, int]:
+    res = _ED25519_ID
+    acc = pt
+    while e > 0:
+        if e & 1:
+            res = _ed_add(res, acc)
+        acc = _ed_double(acc)
+        e >>= 1
+    return res
+
+
+def _ed_encodepoint(pt: Tuple[int, int, int, int]) -> bytes:
+    p = _ED25519_P
+    x, y, z, _ = pt
+    zi = pow(z, p - 2, p)
+    xp = (x * zi) % p
+    yp = (y * zi) % p
+    val = yp | ((xp & 1) << 255)
+    return val.to_bytes(32, "little")
+
+
+def _ed_decodepoint(raw: bytes) -> Tuple[int, int, int, int]:
+    if len(raw) != 32:
+        raise ValueError("Ed25519 point encoding must be exactly 32 bytes.")
+    val = int.from_bytes(raw, "little")
+    sign_bit = (val >> 255) & 1
+    y = val & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        raise ValueError("Invalid Ed25519 y-coordinate (>= p).")
+    x = _ed_xrecover(y, sign_bit=sign_bit)
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+def _ed_equal(p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]) -> bool:
+    p = _ED25519_P
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    return (x1 * z2 - x2 * z1) % p == 0 and (y1 * z2 - y2 * z1) % p == 0
+
+
+def _decode_ed25519_key(key: Union[str, bytes], expected_len: int = 32) -> bytes:
+    """Decode an Ed25519 key from raw bytes, prefixed base64url, hex, or bare base64url."""
+    if isinstance(key, (bytes, bytearray)):
+        raw = bytes(key)
+    else:
+        s = str(key or "").strip()
+        for pfx in ("ed25519_priv:", "ed25519_pub:", "ed25519:"):
+            if s.startswith(pfx):
+                s = s[len(pfx):]
+                break
+        if len(s) == expected_len * 2 and re.fullmatch(r"[0-9a-fA-F]+", s):
+            raw = bytes.fromhex(s)
+        else:
+            pad = "=" * ((4 - len(s) % 4) % 4)
+            raw = base64.urlsafe_b64decode(s + pad)
+    if len(raw) != expected_len:
+        raise ValueError(f"Invalid Ed25519 key length: expected {expected_len} bytes, got {len(raw)}.")
+    return raw
+
+
+def ed25519_public_key_from_private(private_key: Union[str, bytes]) -> bytes:
+    """Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed."""
+    seed = _decode_ed25519_key(private_key, 32)
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encodepoint(_ed_scalarmult(_ED25519_B, a))
+
+
+def ed25519_keygen() -> Dict[str, str]:
+    """Generate a fresh RFC 8032 Ed25519 keypair for asymmetric human PLC approval."""
+    seed = secrets.token_bytes(32)
+    pub = ed25519_public_key_from_private(seed)
+    priv_b64 = base64.urlsafe_b64encode(seed).decode("ascii").rstrip("=")
+    pub_b64 = base64.urlsafe_b64encode(pub).decode("ascii").rstrip("=")
+    return {
+        "algorithm": "Ed25519",
+        "private_key": f"ed25519_priv:{priv_b64}",
+        "public_key": f"ed25519_pub:{pub_b64}",
+        "private_key_hex": seed.hex(),
+        "public_key_hex": pub.hex(),
+        "public_key_fingerprint": hashlib.sha256(pub).hexdigest()[:16],
+    }
+
+
+def ed25519_sign(message: bytes, private_key: Union[str, bytes]) -> bytes:
+    """Sign `message` deterministically per RFC 8032 Section 5.1.6 (64-byte signature)."""
+    seed = _decode_ed25519_key(private_key, 32)
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub_bytes = _ed_encodepoint(_ed_scalarmult(_ED25519_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_bytes = _ed_encodepoint(_ed_scalarmult(_ED25519_B, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + message).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return r_bytes + s.to_bytes(32, "little")
+
+
+def ed25519_verify(message: bytes, signature: bytes, public_key: Union[str, bytes]) -> bool:
+    """Verify an RFC 8032 Ed25519 signature strictly (rejects malleable S >= L and invalid points)."""
+    try:
+        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+            return False
+        pub_bytes = _decode_ed25519_key(public_key, 32)
+        r_bytes = bytes(signature[:32])
+        s = int.from_bytes(signature[32:], "little")
+        if s >= _ED25519_L:
+            return False
+        a_pt = _ed_decodepoint(pub_bytes)
+        r_pt = _ed_decodepoint(r_bytes)
+        k = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + message).digest(), "little") % _ED25519_L
+        lhs = _ed_scalarmult(_ED25519_B, s)
+        rhs = _ed_add(r_pt, _ed_scalarmult(a_pt, k))
+        return _ed_equal(lhs, rhs)
+    except Exception:
+        return False
+
 
 
 # ============================================================================
@@ -499,13 +690,19 @@ class PlantSafetyPolicy:
 # ============================================================================
 
 _STL_WRITE_RE = re.compile(
-    r"^\s*(=|S|R|T)\s+([A-Za-z0-9_.\s]+?)\s*;?\s*(?://.*)?$",
+    r'^\s*(=|S|R|T)\s+("[^"]+"|[A-Za-z0-9_.\s]+?)\s*;?\s*(?://.*)?$',
     re.IGNORECASE,
 )
 _SCL_ASSIGN_RE = re.compile(
-    r"^\s*([A-Za-z0-9_.\[\]]+)\s*:=\s*(.+?)\s*;\s*(?://.*)?$",
+    r'^\s*("[^"]+"|[A-Za-z0-9_.\[\]]+)\s*:=\s*(.+?)\s*;\s*(?://.*)?$',
     re.IGNORECASE,
 )
+_OPN_DB_RE = re.compile(
+    r'^\s*OPN\s+(?:DB\s*(\d+)|"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*;?\s*(?://.*)?$',
+    re.IGNORECASE,
+)
+_BARE_DB_ADDR_RE = re.compile(r"^(DBX|DBB|DBW|DBD)\s*(\d+)(?:\.([0-7]))?$", re.IGNORECASE)
+_SCL_UNBOUNDED_LOOP_RE = re.compile(r"^\s*(WHILE\b.*\bDO\b|REPEAT\b)", re.IGNORECASE)
 _LABEL_DEF_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]{0,15})\s*:\s*(.*)$")
 _JUMP_RE = re.compile(r"^\s*(JU|JC|JCN|JNB|JB|JZ|JN|JP|JM|LOOP)\s+([A-Za-z_][A-Za-z0-9_]{0,15})\b", re.IGNORECASE)
 _INDIRECT_RE = re.compile(
@@ -519,9 +716,67 @@ def _strip_comment(line: str) -> str:
     return line.split("//", 1)[0].strip()
 
 
-def _extract_block_writes(block_name: str, source: str) -> List[Dict[str, Any]]:
-    """Extract all coil/set/reset/transfer/SCL assignment writes with exact line numbers."""
+def _build_symbol_address_map(symbols: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, str]:
+    """Normalize a STEP 7 Symbol Table into uppercase symbol -> canonical address map."""
+    smap: Dict[str, str] = {}
+    for entry in symbols or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = str(entry.get("name") or entry.get("symbol") or "").strip().strip('"')
+        raw_addr = str(entry.get("address") or "").strip()
+        if raw_name and raw_addr:
+            smap[raw_name.upper()] = re.sub(r"\s+", "", raw_addr.upper())
+    return smap
+
+
+def _resolve_operand_to_address(
+    raw_operand: str,
+    *,
+    open_db: Optional[int],
+    symbol_map: Dict[str, str],
+    vendor: str = "siemens_s7_classic",
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Lower a symbolic or stateful-DB operand to a concrete physical PLC address.
+
+    Returns (canonical_address, resolved_from_symbol, is_unqualified_bare_db).
+    """
+    cleaned = str(raw_operand or "").strip()
+    unquoted = cleaned.strip('"').strip()
+    # 1. Symbol table resolution (handles `"SafetyRelay"` or `SafetyRelay` -> `Q0.7`)
+    sym_hit = symbol_map.get(unquoted.upper())
+    if sym_hit:
+        if parse_vendor_address(sym_hit, vendor=vendor) is not None:
+            return sym_hit, unquoted, False
+        # Symbol might refer to bare DBx? Fall through with sym_hit
+        cleaned = sym_hit
+
+    compact = re.sub(r"\s+", "", cleaned.strip('"').upper())
+    # 2. Bare DBX/DBB/DBW/DBD following stateful `OPN DB <n>` -> lower to `DB<n>.DBX...`
+    m_bare = _BARE_DB_ADDR_RE.match(compact)
+    if m_bare:
+        if open_db is not None:
+            return f"DB{open_db}.{compact}", None, False
+        return None, None, True
+
+    # 3. Direct canonical address
+    if parse_vendor_address(compact, vendor=vendor) is not None:
+        return compact, None, False
+    return None, None, False
+
+
+def _extract_block_writes(
+    block_name: str,
+    source: str,
+    *,
+    symbol_map: Optional[Dict[str, str]] = None,
+    vendor: str = "siemens_s7_classic",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Lower STL/SCL statements into concrete physical writes while tracking stateful `OPN DB <n>`."""
+    smap = symbol_map or {}
     writes: List[Dict[str, Any]] = []
+    unqualified_db_writes: List[Dict[str, Any]] = []
+    open_db: Optional[int] = None
+
     for idx, raw_line in enumerate((source or "").splitlines(), start=1):
         line = _strip_comment(raw_line)
         if not line:
@@ -532,33 +787,70 @@ def _extract_block_writes(block_name: str, source: str) -> List[Dict[str, Any]]:
             line = m_lbl.group(2).strip()
             if not line:
                 continue
+
+        # Track stateful `OPN DB <n>` (or `OPN "SafetyDB"`)
+        m_opn = _OPN_DB_RE.match(line)
+        if m_opn:
+            if m_opn.group(1):
+                open_db = int(m_opn.group(1))
+            else:
+                sym_db = (m_opn.group(2) or m_opn.group(3) or "").strip().upper()
+                mapped = smap.get(sym_db, sym_db)
+                m_dbnum = re.fullmatch(r"DB\s*(\d+)", mapped, re.IGNORECASE)
+                open_db = int(m_dbnum.group(1)) if m_dbnum else None
+            continue
+
         m_stl = _STL_WRITE_RE.match(line)
         if m_stl:
             op = m_stl.group(1).upper()
-            target = re.sub(r"\s+", "", m_stl.group(2).strip().upper())
-            if parse_vendor_address(target) is not None:
-                writes.append({"block": block_name, "line": idx, "op": op, "address": target})
+            raw_target = m_stl.group(2).strip()
+            resolved_addr, resolved_sym, is_bare_db = _resolve_operand_to_address(
+                raw_target, open_db=open_db, symbol_map=smap, vendor=vendor
+            )
+            if resolved_addr is not None:
+                rec: Dict[str, Any] = {"block": block_name, "line": idx, "op": op, "address": resolved_addr}
+                if resolved_sym:
+                    rec["symbol"] = resolved_sym
+                if open_db is not None and _BARE_DB_ADDR_RE.match(re.sub(r"\s+", "", raw_target.upper())):
+                    rec["lowered_from_opn_db"] = open_db
+                writes.append(rec)
+            elif is_bare_db:
+                unqualified_db_writes.append({"block": block_name, "line": idx, "op": op, "operand": raw_target})
             continue
+
         m_scl = _SCL_ASSIGN_RE.match(line)
         if m_scl:
-            lhs = re.sub(r"\s+", "", m_scl.group(1).strip().upper())
-            if parse_vendor_address(lhs) is not None:
-                writes.append({"block": block_name, "line": idx, "op": ":=", "address": lhs})
-    return writes
+            raw_lhs = m_scl.group(1).strip()
+            resolved_addr, resolved_sym, is_bare_db = _resolve_operand_to_address(
+                raw_lhs, open_db=open_db, symbol_map=smap, vendor=vendor
+            )
+            if resolved_addr is not None:
+                rec = {"block": block_name, "line": idx, "op": ":=", "address": resolved_addr}
+                if resolved_sym:
+                    rec["symbol"] = resolved_sym
+                writes.append(rec)
+            elif is_bare_db:
+                unqualified_db_writes.append({"block": block_name, "line": idx, "op": ":=", "operand": raw_lhs})
+
+    return writes, unqualified_db_writes
 
 
 def analyze_static_hazards(
     blocks: Dict[str, str],
     policy: PlantSafetyPolicy,
+    *,
+    symbols: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Run non-bypassable static hazard rules across all candidate blocks.
+    """Run non-bypassable lowered-IR static hazard rules across all candidate blocks.
 
-    Returns blocking hazards (fatal to Safety Gate certification), non-blocking
-    warnings, and a complete operand write map.
+    Lowers symbolic aliases (`"SafetyRelay"` -> `Q0.7`) and stateful `OPN DB <n>`
+    (`OPN DB 99; = DBX 0.0` -> `DB99.DBX0.0`) before checking locked safety zones,
+    double-coils, latches, pointers, SCL `WHILE`/`REPEAT` loops, and division hazards.
     """
     blocking: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
     hazards_cfg = policy.forbidden_hazards
+    symbol_map = _build_symbol_address_map(symbols)
 
     coil_writes_by_addr: Dict[str, List[Dict[str, Any]]] = {}
     sr_ops_by_addr: Dict[str, List[Dict[str, Any]]] = {}
@@ -580,17 +872,40 @@ def analyze_static_hazards(
                 "remediation": "Remove this Safety/F-Block from the AI change set; safety blocks are engineer-only.",
             })
 
-        # 2. Extract writes & check Locked Safety I/O Zones + Peripheral Writes
-        blk_writes = _extract_block_writes(bname, src_text)
+        # 2. Extract lowered writes (symbol table + stateful OPN DB tracking)
+        blk_writes, unqual_db = _extract_block_writes(bname, src_text, symbol_map=symbol_map, vendor=policy.vendor)
         all_writes.extend(blk_writes)
+        for udb in unqual_db:
+            item = {
+                "code": "UNQUALIFIED_DB_WRITE",
+                "severity": "HIGH",
+                "block": bname,
+                "line": udb["line"],
+                "operand": udb["operand"],
+                "message": (
+                    f"{bname} line {udb['line']} writes to bare DB offset '{udb['operand']}' without a statically "
+                    "known `OPN DB <n>`, preventing verification against locked safety Data Blocks."
+                ),
+                "remediation": "Use fully qualified DB addressing (e.g., DB10.DBX0.0) instead of implicit DB registers.",
+            }
+            if hazards_cfg.get("block_indirect_pointers", True):
+                blocking.append(item)
+            else:
+                warnings.append(item)
+
         for wr in blk_writes:
             addr = wr["address"]
             op = wr["op"]
             parsed = parse_vendor_address(addr, vendor=policy.vendor)
 
-            # Locked Safety I/O Zone Guard (ALWAYS blocking, overlap-aware!)
+            # Locked Safety I/O Zone Guard (ALWAYS blocking, overlap-aware + lowered symbol/OPN DB!)
             z_locked, z_info = policy.check_address_write_locked(addr)
             if z_locked and z_info:
+                via_note = ""
+                if wr.get("symbol"):
+                    via_note = f" (via symbol '{wr['symbol']}')"
+                elif wr.get("lowered_from_opn_db") is not None:
+                    via_note = f" (lowered via stateful OPN DB {wr['lowered_from_opn_db']})"
                 blocking.append({
                     "code": "LOCKED_SAFETY_IO_WRITE",
                     "severity": "CRITICAL",
@@ -599,7 +914,7 @@ def analyze_static_hazards(
                     "address": addr,
                     "locked_zone": z_info["locked_zone"],
                     "message": (
-                        f"{bname} line {wr['line']} writes to '{addr}', which overlaps locked safety zone "
+                        f"{bname} line {wr['line']} writes to '{addr}'{via_note}, which overlaps locked safety zone "
                         f"'{z_info['locked_zone']}' ({z_info['label']})."
                     ),
                     "remediation": "Do not write or overwrite locked safety I/O or safety DB areas.",
@@ -652,6 +967,26 @@ def analyze_static_hazards(
                     "remediation": "Use explicit, statically verifiable symbolic/absolute addresses instead of AR1/AR2/BLKMOV.",
                 }
                 if hazards_cfg.get("block_indirect_pointers", True):
+                    blocking.append(item)
+                else:
+                    warnings.append(item)
+
+            # SCL unbounded WHILE / REPEAT loops (risk OB80 scan-time watchdog CPU STOP)
+            m_scl_loop = _SCL_UNBOUNDED_LOOP_RE.match(line)
+            if m_scl_loop:
+                item = {
+                    "code": "UNBOUNDED_SCL_LOOP",
+                    "severity": "HIGH",
+                    "block": bname,
+                    "line": idx,
+                    "instruction": m_scl_loop.group(1),
+                    "message": (
+                        f"{bname} line {idx} uses an unbounded SCL loop ('{m_scl_loop.group(1)}'), "
+                        "risking OB80 cycle-time watchdog CPU STOP."
+                    ),
+                    "remediation": "Replace WHILE/REPEAT loops with bounded FOR loops or multi-scan state machines.",
+                }
+                if hazards_cfg.get("block_backward_jumps", True):
                     blocking.append(item)
                 else:
                     warnings.append(item)
@@ -769,6 +1104,8 @@ def analyze_static_hazards(
         "blocking_hazards": blocking,
         "warnings": warnings,
         "written_addresses": sorted({w["address"] for w in all_writes}),
+        "symbols_resolved_count": sum(1 for w in all_writes if w.get("symbol")),
+        "opn_db_lowered_count": sum(1 for w in all_writes if w.get("lowered_from_opn_db") is not None),
     }
 
 
@@ -862,19 +1199,31 @@ def prove_safety_invariants(
          with random input transitions, mid-cycle E-Stop drops, and timer ticks.
     """
     invariants = list(policy.safety_invariants) + list(extra_invariants or [])
+    scope_disclaimer = (
+        "Bounded software-layer verification against VirtualS7PLC "
+        "(not an IEC 61508 SIL-rated hardware safety proof; hardwired E-Stop and certified F-PLC remain primary safety barriers)."
+    )
     if not invariants:
         return {
             "passed": True,
+            "verification_kind": "bounded_state_space_checker_and_fuzzer",
             "invariant_count": 0,
             "exhaustive_vectors_checked": 0,
             "fuzz_cycles_checked": 0,
+            "inputs_discovered": [],
+            "inputs_swept": [],
+            "inputs_truncated": False,
+            "omitted_inputs": [],
             "proof_results": [],
             "counterexamples": [],
+            "scope_disclaimer": scope_disclaimer,
             "note": "No declarative safety_invariants configured in active policy.",
         }
 
     bool_inputs = _extract_bool_inputs(blocks, invariants)
-    exhaustive_inputs = bool_inputs[: max(1, min(int(max_exhaustive_inputs), 8))] if bool_inputs else []
+    exhaustive_cap = max(1, min(int(max_exhaustive_inputs), 8))
+    exhaustive_inputs = bool_inputs[:exhaustive_cap] if bool_inputs else []
+    omitted_inputs = bool_inputs[exhaustive_cap:] if len(bool_inputs) > exhaustive_cap else []
     tracked_outputs: Set[str] = set()
     for inv in invariants:
         for cond in inv.get("must_hold") or []:
@@ -885,7 +1234,7 @@ def prove_safety_invariants(
     violations_by_inv: Dict[str, Dict[str, Any]] = {}
     exhaustive_checked = 0
 
-    # Phase A: Exhaustive truth-table sweep (cold-start + energized-prior-state)
+    # Phase A: Bounded exhaustive truth-table sweep (cold-start + energized-prior-state)
     vectors: List[Tuple[bool, ...]] = (
         list(itertools.product((False, True), repeat=len(exhaustive_inputs))) if exhaustive_inputs else [()]
     )
@@ -919,7 +1268,7 @@ def prove_safety_invariants(
                         **fail_detail,
                     }
 
-    # Phase B: Adversarial multi-cycle state-space fuzzing (seeded deterministic PRNG)
+    # Phase B: Adversarial multi-cycle state-space fuzzing (seeded deterministic PRNG across ALL discovered inputs)
     rng = random.Random(int(seed))
     fuzz_plc = _load_fresh_virtual_plc(blocks, symbols=symbols)
     history: List[Dict[str, Any]] = []
@@ -966,14 +1315,19 @@ def prove_safety_invariants(
 
     return {
         "passed": len(violations_by_inv) == 0,
+        "verification_kind": "bounded_state_space_checker_and_fuzzer",
         "invariant_count": len(invariants),
         "proven_count": sum(1 for r in proof_results if r["status"] == "PROVEN"),
         "violated_count": len(violations_by_inv),
+        "inputs_discovered": bool_inputs,
         "inputs_swept": exhaustive_inputs,
+        "inputs_truncated": len(omitted_inputs) > 0,
+        "omitted_inputs": omitted_inputs,
         "exhaustive_vectors_checked": exhaustive_checked,
         "fuzz_cycles_checked": fuzz_checked,
         "proof_results": proof_results,
         "counterexamples": list(violations_by_inv.values()),
+        "scope_disclaimer": scope_disclaimer,
     }
 
 
@@ -1008,11 +1362,12 @@ def run_shadow_replay(
             in_addrs = _extract_bool_inputs(candidate_blocks, [])
         if not out_addrs:
             # Auto-discover written Q addresses from candidate blocks
+            smap_ro = _build_symbol_address_map(symbols)
             out_addrs = sorted(
                 {
                     w["address"]
                     for bname, src in candidate_blocks.items()
-                    for w in _extract_block_writes(bname, src)
+                    for w in _extract_block_writes(bname, src, symbol_map=smap_ro)[0]
                     if (parse_vendor_address(w["address"]) or {}).get("area") == "Q"
                 }
             )
@@ -1038,10 +1393,11 @@ def run_shadow_replay(
         for fr in frames:
             out_set.update((fr.get("live_outputs") or {}).keys())
         if not out_set:
+            smap_ro = _build_symbol_address_map(symbols)
             out_set.update(
                 w["address"]
                 for bname, src in candidate_blocks.items()
-                for w in _extract_block_writes(bname, src)
+                for w in _extract_block_writes(bname, src, symbol_map=smap_ro)[0]
                 if (parse_vendor_address(w["address"]) or {}).get("area") == "Q"
             )
         out_addrs = sorted(out_set)
@@ -1299,10 +1655,18 @@ def render_human_review_dossier(record: Dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 2. Formal Safety Invariant Proof & Adversarial Fuzzing",
-        f"- **Passed**: `{inv['passed']}` | **Proven**: `{inv.get('proven_count', 0)}/{inv.get('invariant_count', 0)}`",
+        "## 2. Bounded Safety Invariant Verification & Adversarial Fuzzing",
+        f"- **Verification Scope**: `{inv.get('verification_kind', 'bounded_state_space_checker_and_fuzzer')}`",
+        f"- **Passed**: `{inv['passed']}` | **Checked OK**: `{inv.get('proven_count', 0)}/{inv.get('invariant_count', 0)}`",
         f"- **Exhaustive Vectors Checked**: `{inv.get('exhaustive_vectors_checked', 0)}` | **Adversarial Fuzz Cycles**: `{inv.get('fuzz_cycles_checked', 0)}`",
     ])
+    if inv.get("inputs_truncated"):
+        lines.append(
+            f"- **BOUNDED-SWEEP NOTICE**: Exhaustive truth-table capped at {len(inv.get('inputs_swept') or [])} inputs; "
+            f"omitted from exhaustive sweep (covered by fuzzing only): `{', '.join(inv.get('omitted_inputs') or [])}`."
+        )
+    if inv.get("scope_disclaimer"):
+        lines.append(f"- **Safety Layer Scope**: {inv['scope_disclaimer']}")
     if inv.get("proof_results"):
         lines.extend(["", "| Invariant ID | Severity | Status | Description |", "|---|---|---|---|"])
         for pr in inv["proof_results"]:
@@ -1482,47 +1846,121 @@ class ChangeRequestStore:
 
 
 # ============================================================================
-# 8. OUT-OF-BAND CRYPTOGRAPHIC HUMAN APPROVAL TICKET ENGINE (HMAC-SHA256)
+# 8. OUT-OF-BAND CRYPTOGRAPHIC HUMAN APPROVAL ENGINE (ED25519 + SQLITE WAL)
 # ============================================================================
 
 class ApprovalTicketManager:
-    """Issues (out-of-band CLI only) and verifies/consumes single-use HMAC-SHA256 Approval Tickets.
+    """Issues (engineer workstation CLI only) and verifies/consumes single-use Approval Tickets.
 
-    The signing secret lives ONLY in `S7_APPROVAL_SIGNING_KEY` (never exposed to MCP).
+    Preferred Asymmetric Posture (Ed25519 `s7edv2`):
+      - Engineer workstation CLI holds `S7_APPROVAL_PRIVATE_KEY` to sign tickets.
+      - MCP server process holds ONLY `S7_APPROVAL_PUBLIC_KEY` to verify signatures
+        (mathematically incapable of forging tickets even under full server compromise).
+    Legacy Fallback Posture (HMAC-SHA256 `s7apv1`):
+      - Supported when `S7_APPROVAL_SIGNING_KEY` (>= 16 bytes) is configured without Ed25519 keys.
+
+    Replay & Revocation Persistence:
+      - Backed by a cross-process ACID SQLite WAL database (`PRAGMA synchronous=FULL`,
+        `BEGIN IMMEDIATE` atomic check-and-insert). Fails CLOSED on any DB corruption!
     """
 
-    PREFIX = "s7apv1"
+    ED25519_PREFIX = "s7edv2"
+    LEGACY_HMAC_PREFIX = "s7apv1"
+    PREFIX = ED25519_PREFIX
     MIN_SECRET_BYTES = 16
 
     def __init__(self, ledger_path: Path) -> None:
-        self._ledger_path = Path(ledger_path).resolve()
+        raw_p = Path(ledger_path).resolve()
+        self._db_path = raw_p.with_suffix(".db") if raw_p.suffix.lower() == ".json" else raw_p
+        self._ledger_path = self._db_path
         self._lock = threading.Lock()
 
-    def _get_signing_secret(self) -> bytes:
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def _connect_db(self) -> sqlite3.Connection:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS consumed_nonces (
+                nonce TEXT PRIMARY KEY,
+                ticket_id TEXT NOT NULL,
+                change_request_id TEXT,
+                approver_id TEXT,
+                target TEXT,
+                consumed_at_utc TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_tickets (
+                ticket_id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                revoked_at_utc TEXT NOT NULL
+            )
+            """
+        )
+        return conn
+
+    def _get_ed25519_private_key(self) -> Optional[bytes]:
+        raw = (os.environ.get("S7_APPROVAL_PRIVATE_KEY", "") or "").strip()
+        if not raw:
+            return None
+        return _decode_ed25519_key(raw, 32)
+
+    def _get_ed25519_public_key(self) -> Optional[bytes]:
+        raw_pub = (os.environ.get("S7_APPROVAL_PUBLIC_KEY", "") or "").strip()
+        if raw_pub:
+            return _decode_ed25519_key(raw_pub, 32)
+        priv = self._get_ed25519_private_key()
+        if priv is not None:
+            return ed25519_public_key_from_private(priv)
+        return None
+
+    def _get_legacy_hmac_secret(self) -> Optional[bytes]:
         raw = os.environ.get("S7_APPROVAL_SIGNING_KEY", "") or ""
         if len(raw.encode("utf-8")) < self.MIN_SECRET_BYTES:
-            raise RuntimeError(
-                "Out-of-band signing key is not configured or too short. "
-                "Set environment variable S7_APPROVAL_SIGNING_KEY (>= 16 characters) on the engineering host."
-            )
+            return None
         return raw.encode("utf-8")
 
-    def _load_ledger(self) -> Dict[str, Any]:
-        if not self._ledger_path.is_file():
-            return {"consumed_nonces": {}, "revoked_tickets": {}}
+    def signing_posture(self) -> Dict[str, Any]:
+        """Return safe, secret-free status of configured cryptographic verification/signing keys."""
+        priv_ok = False
+        pub_bytes: Optional[bytes] = None
         try:
-            data = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("consumed_nonces", {})
-                data.setdefault("revoked_tickets", {})
-                return data
+            priv_ok = self._get_ed25519_private_key() is not None
         except Exception:
-            pass
-        return {"consumed_nonces": {}, "revoked_tickets": {}}
+            priv_ok = False
+        try:
+            pub_bytes = self._get_ed25519_public_key()
+        except Exception:
+            pub_bytes = None
+        hmac_ok = self._get_legacy_hmac_secret() is not None
 
-    def _save_ledger(self, data: Dict[str, Any]) -> None:
-        self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ledger_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        if pub_bytes is not None and not priv_ok:
+            mode = "ed25519_public_only"
+        elif pub_bytes is not None and priv_ok:
+            mode = "ed25519_keypair"
+        elif hmac_ok:
+            mode = "hmac_legacy"
+        else:
+            mode = "unconfigured"
+
+        return {
+            "mode": mode,
+            "asymmetric_enforced": pub_bytes is not None,
+            "can_verify": (pub_bytes is not None) or hmac_ok,
+            "can_sign": priv_ok or (hmac_ok and pub_bytes is None),
+            "public_key_fingerprint": hashlib.sha256(pub_bytes).hexdigest()[:16] if pub_bytes else None,
+            "ledger_backend": "sqlite_wal_fail_closed",
+        }
 
     def issue_ticket(
         self,
@@ -1536,20 +1974,37 @@ class ApprovalTicketManager:
         ttl_minutes: int = 30,
         scope: str = "deploy",
     ) -> Dict[str, Any]:
-        """Sign a single-use, time-bounded Approval Ticket (intended for local engineer CLI only)."""
+        """Sign a single-use, time-bounded Approval Ticket (engineer workstation CLI only)."""
         if not str(approver_id or "").strip():
             raise ValueError("approver_id is required to sign an industrial PLC change.")
         if not str(reason or "").strip():
             raise ValueError("reason is required for IEC 62443 change justification.")
-        secret_bytes = self._get_signing_secret()
+
+        ed_priv = self._get_ed25519_private_key()
+        ed_pub_env = (os.environ.get("S7_APPROVAL_PUBLIC_KEY", "") or "").strip()
+        legacy_hmac = self._get_legacy_hmac_secret()
+
+        if ed_priv is None and ed_pub_env:
+            raise RuntimeError(
+                "This host is configured in Ed25519 public-key-only verification mode (S7_APPROVAL_PUBLIC_KEY set, "
+                "S7_APPROVAL_PRIVATE_KEY absent). Run `approve-change` on the Senior PLC Engineer's workstation."
+            )
+        if ed_priv is None and legacy_hmac is None:
+            raise RuntimeError(
+                "No approval signing key configured. Generate an asymmetric Ed25519 keypair via `safety-keygen` "
+                "and set S7_APPROVAL_PRIVATE_KEY on the engineer workstation (and S7_APPROVAL_PUBLIC_KEY on the MCP server)."
+            )
+
         now = datetime.datetime.now(datetime.timezone.utc)
         ttl = max(1, min(int(ttl_minutes), 480))
         exp = now + datetime.timedelta(minutes=ttl)
         ticket_id = f"tkt_{secrets.token_hex(6)}"
         nonce = secrets.token_hex(16)
+        use_ed25519 = ed_priv is not None
 
         payload = {
-            "v": 1,
+            "v": 2 if use_ed25519 else 1,
+            "alg": "Ed25519" if use_ed25519 else "HMAC-SHA256",
             "ticket_id": ticket_id,
             "scope": scope,
             "change_request_id": change_request_id,
@@ -1564,11 +2019,21 @@ class ApprovalTicketManager:
         }
         payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
-        sig_hex = hmac.new(secret_bytes, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
-        token = f"{self.PREFIX}.{payload_b64}.{sig_hex}"
+
+        if use_ed25519 and ed_priv is not None:
+            sig_bytes = ed25519_sign(payload_b64.encode("ascii"), ed_priv)
+            sig_b64 = base64.urlsafe_b64encode(sig_bytes).decode("ascii").rstrip("=")
+            token = f"{self.ED25519_PREFIX}.{payload_b64}.{sig_b64}"
+            alg_name = "Ed25519"
+        else:
+            assert legacy_hmac is not None
+            sig_hex = hmac.new(legacy_hmac, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+            token = f"{self.LEGACY_HMAC_PREFIX}.{payload_b64}.{sig_hex}"
+            alg_name = "HMAC-SHA256"
 
         return {
             "ticket_id": ticket_id,
+            "algorithm": alg_name,
             "approval_ticket": token,
             "change_request_id": change_request_id,
             "project_fingerprint": project_fingerprint,
@@ -1580,13 +2045,30 @@ class ApprovalTicketManager:
 
     def revoke_ticket(self, ticket_id: str, *, actor: str, reason: str) -> Dict[str, Any]:
         with self._lock:
-            ledger = self._load_ledger()
-            ledger["revoked_tickets"][str(ticket_id).strip()] = {
-                "actor": actor,
-                "reason": reason,
-                "revoked_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            }
-            self._save_ledger(ledger)
+            conn = self._connect_db()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO revoked_tickets (ticket_id, actor, reason, revoked_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        str(ticket_id).strip(),
+                        str(actor).strip(),
+                        str(reason).strip(),
+                        datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    ),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
         return {"ok": True, "ticket_id": ticket_id, "revoked": True}
 
     def verify_and_consume(
@@ -1599,27 +2081,61 @@ class ApprovalTicketManager:
         expected_scope: Optional[str] = None,
         consume: bool = True,
     ) -> Dict[str, Any]:
-        """Verify cryptographic signature, expiry, target, fingerprint, revocation, and single-use nonce."""
+        """Verify Ed25519 (or legacy HMAC) signature, expiry, bindings, revocation, and atomic single-use nonce."""
         if not ticket or not isinstance(ticket, str):
             return {"allowed": False, "reason": "missing_approval_ticket", "message": "Human-signed approval_ticket is required."}
 
-        try:
-            secret_bytes = self._get_signing_secret()
-        except Exception as exc:
-            return {"allowed": False, "reason": "signing_key_unconfigured", "message": str(exc)}
-
         parts = ticket.strip().split(".")
-        if len(parts) != 3 or parts[0] != self.PREFIX:
+        if len(parts) != 3 or parts[0] not in (self.ED25519_PREFIX, self.LEGACY_HMAC_PREFIX):
             return {"allowed": False, "reason": "malformed_ticket", "message": "Invalid approval ticket format."}
-        _, payload_b64, sig_hex = parts
+        prefix, payload_b64, sig_part = parts
 
-        expected_sig = hmac.new(secret_bytes, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig_hex.lower(), expected_sig.lower()):
-            return {
-                "allowed": False,
-                "reason": "invalid_signature",
-                "message": "Approval ticket cryptographic signature verification FAILED (possible tampering or wrong key).",
-            }
+        if prefix == self.ED25519_PREFIX:
+            try:
+                pub_bytes = self._get_ed25519_public_key()
+            except Exception as exc:
+                return {"allowed": False, "reason": "signing_key_invalid", "message": str(exc)}
+            if pub_bytes is None:
+                return {
+                    "allowed": False,
+                    "reason": "signing_key_unconfigured",
+                    "message": "S7_APPROVAL_PUBLIC_KEY is not configured on this MCP server.",
+                }
+            try:
+                spad = "=" * ((4 - len(sig_part) % 4) % 4)
+                sig_bytes = base64.urlsafe_b64decode(sig_part + spad)
+            except Exception:
+                return {"allowed": False, "reason": "invalid_signature", "message": "Malformed Ed25519 signature encoding."}
+            if not ed25519_verify(payload_b64.encode("ascii"), sig_bytes, pub_bytes):
+                return {
+                    "allowed": False,
+                    "reason": "invalid_signature",
+                    "message": "Ed25519 approval ticket signature verification FAILED (possible tampering or wrong key).",
+                }
+            verified_alg = "Ed25519"
+        else:
+            # Legacy s7apv1 HMAC-SHA256
+            legacy_secret = self._get_legacy_hmac_secret()
+            if legacy_secret is None:
+                if (os.environ.get("S7_APPROVAL_PUBLIC_KEY", "") or "").strip():
+                    return {
+                        "allowed": False,
+                        "reason": "legacy_hmac_disabled_ed25519_required",
+                        "message": "Server enforces asymmetric Ed25519 (s7edv2) tickets; legacy HMAC tickets are rejected.",
+                    }
+                return {
+                    "allowed": False,
+                    "reason": "signing_key_unconfigured",
+                    "message": "No verification key configured (set S7_APPROVAL_PUBLIC_KEY or S7_APPROVAL_SIGNING_KEY).",
+                }
+            expected_sig = hmac.new(legacy_secret, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig_part.lower(), expected_sig.lower()):
+                return {
+                    "allowed": False,
+                    "reason": "invalid_signature",
+                    "message": "Approval ticket cryptographic signature verification FAILED (possible tampering or wrong key).",
+                }
+            verified_alg = "HMAC-SHA256"
 
         try:
             pad = "=" * ((4 - len(payload_b64) % 4) % 4)
@@ -1687,33 +2203,78 @@ class ApprovalTicketManager:
         if not nonce:
             return {"allowed": False, "reason": "missing_nonce", "message": "Approval ticket missing replay-protection nonce."}
 
-        # Atomic revocation + single-use consumption check
+        # Atomic, cross-process, FAIL-CLOSED SQLite WAL check + single-use consumption
         with self._lock:
-            ledger = self._load_ledger()
-            if ticket_id in ledger.get("revoked_tickets", {}):
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect_db()
+                conn.execute("BEGIN IMMEDIATE;")
+                rev_row = conn.execute(
+                    "SELECT actor, reason FROM revoked_tickets WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()
+                if rev_row is not None:
+                    conn.execute("ROLLBACK;")
+                    return {
+                        "allowed": False,
+                        "reason": "ticket_revoked",
+                        "message": f"Approval ticket '{ticket_id}' was revoked by '{rev_row[0]}': {rev_row[1]}.",
+                    }
+                cons_row = conn.execute(
+                    "SELECT ticket_id, consumed_at_utc FROM consumed_nonces WHERE nonce = ?",
+                    (nonce,),
+                ).fetchone()
+                if cons_row is not None:
+                    conn.execute("ROLLBACK;")
+                    return {
+                        "allowed": False,
+                        "reason": "ticket_already_consumed",
+                        "message": f"Approval ticket '{ticket_id}' has already been used (single-use replay blocked).",
+                    }
+                if consume:
+                    conn.execute(
+                        """
+                        INSERT INTO consumed_nonces
+                            (nonce, ticket_id, change_request_id, approver_id, target, consumed_at_utc)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            nonce,
+                            ticket_id,
+                            payload.get("change_request_id"),
+                            payload.get("approver_id"),
+                            t_exp,
+                            datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        ),
+                    )
+                    conn.execute("COMMIT;")
+                else:
+                    conn.execute("ROLLBACK;")
+            except (sqlite3.Error, OSError) as exc:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                # FAIL CLOSED: corrupt or inaccessible ticket ledger MUST block actuation!
                 return {
                     "allowed": False,
-                    "reason": "ticket_revoked",
-                    "message": f"Approval ticket '{ticket_id}' was revoked by an engineer.",
+                    "reason": "ticket_ledger_corrupt_fail_closed",
+                    "message": (
+                        f"Approval ticket SQLite WAL ledger is corrupt or inaccessible ({exc}); "
+                        "refusing live PLC actuation (fail-closed)."
+                    ),
                 }
-            if nonce in ledger.get("consumed_nonces", {}):
-                return {
-                    "allowed": False,
-                    "reason": "ticket_already_consumed",
-                    "message": f"Approval ticket '{ticket_id}' has already been used (single-use replay blocked).",
-                }
-            if consume:
-                ledger["consumed_nonces"][nonce] = {
-                    "ticket_id": ticket_id,
-                    "change_request_id": payload.get("change_request_id"),
-                    "approver_id": payload.get("approver_id"),
-                    "target": t_exp,
-                    "consumed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                }
-                self._save_ledger(ledger)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
         return {
             "allowed": True,
+            "algorithm": verified_alg,
             "ticket_id": ticket_id,
             "change_request_id": payload.get("change_request_id"),
             "approver_id": payload.get("approver_id"),
@@ -1729,12 +2290,12 @@ class ApprovalTicketManager:
 # ============================================================================
 
 class OTSafetyGate:
-    """High-level coordinator wiring Policy, Static Hazards, Formal Prover, Shadow Replay, CR Store & Tickets."""
+    """High-level coordinator wiring Policy, Static Hazards, Bounded Invariants, Shadow Replay, CR Store & Tickets."""
 
     def __init__(self, workspace_dir: Path, policy: Optional[PlantSafetyPolicy] = None) -> None:
         self._workspace_dir = Path(workspace_dir).resolve()
         self.cr_store = ChangeRequestStore(self._workspace_dir / "change_requests")
-        self.ticket_manager = ApprovalTicketManager(self._workspace_dir / "safety_gate" / "consumed_tickets.json")
+        self.ticket_manager = ApprovalTicketManager(self._workspace_dir / "safety_gate" / "tickets.db")
         self._policy_override = policy
         self._policy_error: Optional[str] = None
         self._policy = self._load_active_policy()
@@ -1787,7 +2348,7 @@ class OTSafetyGate:
         fuzz_cycles: int = 200,
     ) -> Dict[str, Any]:
         """Run all independent automated safety gates and mint an immutable Change Request Bundle."""
-        static_report = analyze_static_hazards(blocks, self._policy)
+        static_report = analyze_static_hazards(blocks, self._policy, symbols=symbols)
         invariant_report = prove_safety_invariants(
             blocks,
             self._policy,

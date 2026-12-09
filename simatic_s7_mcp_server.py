@@ -159,7 +159,9 @@ from simatic_s7_mcp import (
     OTSafetyGate,
     PlantSafetyPolicy,
     create_default_plant_policy,
+    ed25519_keygen,
     evaluate_safe_state_interlocks,
+    render_human_review_dossier,
     run_shadow_replay,
 )
 
@@ -7083,6 +7085,285 @@ def set_access_mode(mode: Union[AccessMode, str]) -> AccessMode:
     return ACTIVE_ACCESS_MODE
 
 
+def _consume_live_plc_ticket(
+    *,
+    tool: str,
+    scope: str,
+    target_id: str,
+    approval_ticket: Optional[str],
+    expected_fingerprint: Optional[str] = None,
+    expected_block_hashes: Optional[Dict[str, str]] = None,
+    fail_closed_audit: bool = False,
+    details: Optional[Dict[str, Any]] = None,
+    started_at: Optional[float] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Atomically consume a pre-verified single-use ticket in SQLite WAL and write a fail-closed audit record."""
+    if not approval_ticket:
+        return None, None
+    consumed = SAFETY_GATE.ticket_manager.verify_and_consume(
+        approval_ticket,
+        expected_target=target_id,
+        expected_fingerprint=expected_fingerprint,
+        expected_block_hashes=expected_block_hashes,
+        expected_scope=scope,
+        consume=True,
+    )
+    if not consumed.get("allowed"):
+        err_obj: Dict[str, Any] = {
+            "success": False,
+            "status": "APPROVAL_INVALID",
+            "failure_category": FailureCategory.APPROVAL_INVALID.value,
+            "target": target_id,
+            "approval_check": consumed,
+            "error": consumed.get("message"),
+        }
+        if started_at is not None:
+            err_obj["latency_ms"] = round((time.perf_counter() - started_at) * 1000.0, 2)
+        return json.dumps(err_obj, separators=(",", ":")), None
+
+    audit_details = {
+        "scope": scope,
+        "algorithm": consumed.get("algorithm"),
+        "ticket_id": consumed.get("ticket_id"),
+        "change_request_id": consumed.get("change_request_id"),
+        "reason": consumed.get("reason"),
+        **(details or {}),
+    }
+    try:
+        AUDIT_LOGGER.record(
+            tool=tool,
+            action="human_approval_consumed",
+            target=target_id,
+            content_hash=expected_fingerprint,
+            actor=str(consumed.get("approver_id") or ""),
+            success=True,
+            status="AUTHORIZED",
+            details=audit_details,
+            fail_closed=fail_closed_audit,
+        )
+    except Exception as exc:
+        err_obj = {
+            "success": False,
+            "status": "AUDIT_WRITE_FAILED",
+            "failure_category": FailureCategory.AUDIT_WRITE_FAILED.value,
+            "target": target_id,
+            "error": f"Aborting live PLC actuation before write: {exc}",
+        }
+        if started_at is not None:
+            err_obj["latency_ms"] = round((time.perf_counter() - started_at) * 1000.0, 2)
+        return json.dumps(err_obj, separators=(",", ":")), None
+    return None, consumed
+
+
+def _authorize_live_plc_actuation(
+    *,
+    tool: str,
+    action: str,
+    scope: str,
+    host: str,
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    approval_ticket: Optional[str] = None,
+    block_names: Optional[Sequence[str]] = None,
+    addresses: Optional[Sequence[str]] = None,
+    expected_fingerprint: Optional[str] = None,
+    expected_block_hashes: Optional[Dict[str, str]] = None,
+    change_request_id: Optional[str] = None,
+    consume_ticket: bool = True,
+    started_at: Optional[float] = None,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Single non-bypassable OT Actuation Gate governing ALL live PLC write/mutation paths.
+
+    Enforces in strict order BEFORE any byte is transmitted to a live PLC:
+      1. Locked Safety/F-Block Guard (non-bypassable even on loopback/staging)
+      2. Locked Safety I/O & Safety DB Zone Guard (overlap-aware, non-bypassable)
+      3. Asymmetric Ed25519 (or legacy HMAC) Human Approval Ticket pre-verification
+      4. Live Machine-Safe-State Tag Interlocks over S7comm (fail-closed)
+      5. Atomic single-use SQLite WAL ticket consumption + fail-closed IEC 62443 audit write
+    """
+    h_low = str(host or "").strip().lower()
+    target_id = f"{h_low}:{int(port)}:r{int(rack)}s{int(slot)}"
+
+    def _err(payload: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        if started_at is not None:
+            payload["latency_ms"] = round((time.perf_counter() - started_at) * 1000.0, 2)
+        return json.dumps(payload, separators=(",", ":")), {}
+
+    # 1. Locked Safety / F-Block Guard
+    derived_addresses = list(addresses or [])
+    for raw_bname in block_names or []:
+        bname = re.sub(r"\s+", "", str(raw_bname or "").strip().upper())
+        if not bname:
+            continue
+        blk_locked, blk_reason = SAFETY_GATE.policy.is_block_locked(bname)
+        if blk_locked:
+            AUDIT_LOGGER.record(
+                tool=tool,
+                action="safety_policy_block_locked",
+                target=target_id,
+                success=False,
+                status="SAFETY_POLICY_BLOCKED",
+                failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                details={"op": action, "block": bname, "reason": blk_reason},
+            )
+            return _err({
+                "success": False,
+                "status": "SAFETY_POLICY_BLOCKED",
+                "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                "blocked_block": bname,
+                "error": blk_reason,
+            })
+        # Also map DB<n> block mutations into DB<n>.DBB0 so locked Safety DB zones cannot be bypassed via delete/deploy
+        m_db = re.fullmatch(r"DB(\d+)", bname)
+        if m_db:
+            derived_addresses.append(f"DB{m_db.group(1)}.DBB0")
+
+    # 2. Locked Safety I/O & Safety DB Zone Guard (overlap-aware)
+    for wr_addr in derived_addresses:
+        if not wr_addr:
+            continue
+        z_locked, z_info = SAFETY_GATE.policy.check_address_write_locked(wr_addr)
+        if z_locked and z_info:
+            AUDIT_LOGGER.record(
+                tool=tool,
+                action="locked_io_write_blocked",
+                target=target_id,
+                success=False,
+                status="SAFETY_POLICY_BLOCKED",
+                failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                details={"op": action, **z_info},
+            )
+            return _err({
+                "success": False,
+                "status": "SAFETY_POLICY_BLOCKED",
+                "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                "locked_zone": z_info,
+                "error": (
+                    f"Action '{action}' touching '{wr_addr}' blocked by Plant Safety Policy: "
+                    f"overlaps locked safety zone '{z_info['locked_zone']}' ({z_info['label']})."
+                ),
+            })
+
+    # 3. Cryptographic Human Approval Ticket pre-verification (without consuming yet)
+    req_human, req_reason = SAFETY_GATE.policy.requires_human_approval(host=host, port=port, rack=rack, slot=slot)
+    approval_verified: Optional[Dict[str, Any]] = None
+    if req_human or approval_ticket:
+        if not approval_ticket:
+            AUDIT_LOGGER.record(
+                tool=tool,
+                action="human_approval_required",
+                target=target_id,
+                content_hash=expected_fingerprint,
+                success=False,
+                status="HUMAN_APPROVAL_REQUIRED",
+                failure_category=FailureCategory.APPROVAL_REQUIRED.value,
+                details={"scope": scope, "op": action, "reason": req_reason, "change_request_id": change_request_id},
+            )
+            return _err({
+                "success": False,
+                "status": "HUMAN_APPROVAL_REQUIRED",
+                "failure_category": FailureCategory.APPROVAL_REQUIRED.value,
+                "target": target_id,
+                "scope": scope,
+                "project_fingerprint": expected_fingerprint,
+                "error": (
+                    f"{req_reason} Have a Senior PLC Engineer sign out-of-band via `approve-change --scope {scope}` "
+                    "and pass `approval_ticket`."
+                ),
+            })
+
+        approval_verified = SAFETY_GATE.ticket_manager.verify_and_consume(
+            approval_ticket,
+            expected_target=target_id,
+            expected_fingerprint=expected_fingerprint,
+            expected_block_hashes=expected_block_hashes,
+            expected_scope=scope,
+            consume=False,
+        )
+        if not approval_verified.get("allowed"):
+            AUDIT_LOGGER.record(
+                tool=tool,
+                action="human_approval_rejected",
+                target=target_id,
+                content_hash=expected_fingerprint,
+                success=False,
+                status="APPROVAL_INVALID",
+                failure_category=FailureCategory.APPROVAL_INVALID.value,
+                details={"scope": scope, "op": action, "reason": approval_verified.get("reason")},
+            )
+            return _err({
+                "success": False,
+                "status": "APPROVAL_INVALID",
+                "failure_category": FailureCategory.APPROVAL_INVALID.value,
+                "target": target_id,
+                "project_fingerprint": expected_fingerprint,
+                "approval_check": approval_verified,
+                "error": approval_verified.get("message"),
+            })
+
+    # 4. Live Machine-Safe-State Tag Interlock (Fail-Closed BEFORE ticket consumption or any write!)
+    safe_interlocks_cfg = SAFETY_GATE.policy.safe_state_interlocks_for(host=host, port=port, rack=rack, slot=slot)
+    safe_interlock_report: Optional[Dict[str, Any]] = None
+    if safe_interlocks_cfg and h_low != "virtual":
+        def _read_interlock_tag(addr: str, dtype: Optional[str]) -> Dict[str, Any]:
+            return runtime_client.read_memory(
+                address_or_symbol=addr,
+                data_type=dtype,
+                host=host,
+                port=port,
+                rack=rack,
+                slot=slot,
+            )
+        safe_interlock_report = evaluate_safe_state_interlocks(safe_interlocks_cfg, _read_interlock_tag)
+        if not safe_interlock_report.get("allowed"):
+            AUDIT_LOGGER.record(
+                tool=tool,
+                action="safe_state_interlock_blocked",
+                target=target_id,
+                content_hash=expected_fingerprint,
+                success=False,
+                status="SAFE_STATE_INTERLOCK_BLOCKED",
+                failure_category=FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                details={"scope": scope, "op": action, "failed_interlocks": safe_interlock_report.get("failed_interlocks")},
+            )
+            return _err({
+                "success": False,
+                "status": "SAFE_STATE_INTERLOCK_BLOCKED",
+                "failure_category": FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                "target": target_id,
+                "safe_state_interlocks": safe_interlock_report,
+                "error": (
+                    "Physical PLC is NOT in a safe commissioning state. "
+                    "One or more live machine-safe-state interlock tags failed; actuation aborted before any write."
+                ),
+            })
+
+    # 5. Optional immediate atomic consumption + fail-closed durable audit write
+    if consume_ticket and approval_ticket and approval_verified and approval_verified.get("allowed"):
+        cons_err, consumed = _consume_live_plc_ticket(
+            tool=tool,
+            scope=scope,
+            target_id=target_id,
+            approval_ticket=approval_ticket,
+            expected_fingerprint=expected_fingerprint,
+            expected_block_hashes=expected_block_hashes,
+            fail_closed_audit=bool(req_human),
+            details={"op": action, "blocks": list(block_names or []), "addresses": list(addresses or [])},
+            started_at=started_at,
+        )
+        if cons_err:
+            return cons_err, {}
+        approval_verified = consumed
+
+    return None, {
+        "target": target_id,
+        "requires_human_approval": req_human,
+        "human_approval": approval_verified,
+        "safe_state_interlocks": safe_interlock_report,
+    }
+
+
 def _check_access_mode(tool_name: str, required: AccessMode = AccessMode.READ_WRITE) -> Optional[str]:
     """Returns a canonical JSON error string if ACTIVE_ACCESS_MODE forbids this operation, else None."""
     rank = {AccessMode.READ_ONLY: 0, AccessMode.READ_WRITE: 1, AccessMode.FULL: 2}
@@ -10945,12 +11226,32 @@ def s7_plc_deploy_program(
     h_low = host.strip().lower()
     tr_mode = (transport or "tcp").strip().lower()
 
-    # Optional COM transport delegation (still gated by FAT gate below when require_fat_pass=True)
+    # Optional COM transport delegation (MUST pass the exact same non-bypassable OT Actuation Gate + FAT Gate!)
     if tr_mode == "com":
+        eff_fp = project_fingerprint or (
+            _VERIFICATION_STUDIO_SESSION.project_fingerprint if _VERIFICATION_STUDIO_SESSION is not None else ""
+        )
+        com_block_list = list(blocks or [])
+        if not com_block_list and block_name:
+            com_block_list = [block_name]
+        blocked_json, auth_ctx = _authorize_live_plc_actuation(
+            tool="s7_plc_deploy_program",
+            action="com_deploy",
+            scope="deploy",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            approval_ticket=approval_ticket,
+            block_names=com_block_list,
+            expected_fingerprint=eff_fp or None,
+            change_request_id=change_request_id,
+            consume_ticket=False,
+            started_at=t0,
+        )
+        if blocked_json:
+            return blocked_json
         if require_fat_pass:
-            eff_fp = project_fingerprint or (
-                _VERIFICATION_STUDIO_SESSION.project_fingerprint if _VERIFICATION_STUDIO_SESSION is not None else ""
-            )
             gate = FAT_GATE_LEDGER.verify_gate(eff_fp) if eff_fp else {
                 "allowed": False,
                 "reason": "missing_fat_certificate",
@@ -10966,6 +11267,19 @@ def s7_plc_deploy_program(
                         "error": gate.get("message"),
                     }, separators=(",", ":"),
                 )
+        if approval_ticket:
+            cons_err, _ = _consume_live_plc_ticket(
+                tool="s7_plc_deploy_program",
+                scope="deploy",
+                target_id=auth_ctx["target"],
+                approval_ticket=approval_ticket,
+                expected_fingerprint=eff_fp or None,
+                fail_closed_audit=bool(auth_ctx.get("requires_human_approval")),
+                details={"transport": "com", "blocks": com_block_list},
+                started_at=t0,
+            )
+            if cons_err:
+                return cons_err
         return s7_com_download_blocks(
             blocks=blocks,
             project_name=project_name,
@@ -11129,134 +11443,30 @@ def s7_plc_deploy_program(
                 }, separators=(",", ":"),
             )
 
-        # ---- GUARDRAIL 0A: Engineer-Owned Policy Locked Safety/F-Block Guard (NON-BYPASSABLE) ----
-        for bname in sorted(blocks_to_deploy.keys()):
-            blk_locked, blk_reason = SAFETY_GATE.policy.is_block_locked(bname)
-            if blk_locked:
-                AUDIT_LOGGER.record(
-                    tool="s7_plc_deploy_program",
-                    action="safety_policy_block_locked",
-                    target=f"{host}:{port}:r{rack}s{slot}",
-                    success=False,
-                    status="SAFETY_POLICY_BLOCKED",
-                    failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
-                    details={"block": bname, "reason": blk_reason},
-                )
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "SAFETY_POLICY_BLOCKED",
-                        "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
-                        "blocked_block": bname,
-                        "error": blk_reason,
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }, separators=(",", ":"),
-                )
-
-        # ---- GUARDRAIL 0B: Out-of-Band Cryptographic Human Approval Ticket Verification ----
+        # ---- GUARDRAIL 0 (UNIFIED): Locked Blocks/Zones + Ed25519 Human Approval + Live Safe-State Interlocks ----
         deploy_fingerprint = project_fingerprint or compute_project_fingerprint(mc7_blocks=blocks_to_deploy)
-        target_id = f"{host.strip().lower()}:{int(port)}:r{int(rack)}s{int(slot)}"
+        target_id = f"{h_low}:{int(port)}:r{int(rack)}s{int(slot)}"
         block_sha_map = {k: hashlib.sha256(bytes(v)).hexdigest() for k, v in blocks_to_deploy.items()}
-        req_human, req_reason = SAFETY_GATE.policy.requires_human_approval(host=host, port=port, rack=rack, slot=slot)
-        approval_verified: Optional[Dict[str, Any]] = None
-        if req_human or approval_ticket:
-            if not approval_ticket:
-                AUDIT_LOGGER.record(
-                    tool="s7_plc_deploy_program",
-                    action="human_approval_required",
-                    target=target_id,
-                    content_hash=deploy_fingerprint,
-                    success=False,
-                    status="HUMAN_APPROVAL_REQUIRED",
-                    failure_category=FailureCategory.APPROVAL_REQUIRED.value,
-                    details={"reason": req_reason, "change_request_id": change_request_id},
-                )
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "HUMAN_APPROVAL_REQUIRED",
-                        "failure_category": FailureCategory.APPROVAL_REQUIRED.value,
-                        "target": target_id,
-                        "project_fingerprint": deploy_fingerprint,
-                        "error": (
-                            f"{req_reason} Run s7_safety_evaluate_change to generate a Human Review Dossier, "
-                            "have a Senior PLC Engineer sign out-of-band via `approve-change`, and pass `approval_ticket`."
-                        ),
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }, separators=(",", ":"),
-                )
-            # Pre-verify cryptographic signature/expiry/target/fingerprint/revocation before checking live PLC interlocks
-            approval_verified = SAFETY_GATE.ticket_manager.verify_and_consume(
-                approval_ticket,
-                expected_target=target_id,
-                expected_fingerprint=deploy_fingerprint,
-                expected_block_hashes=block_sha_map,
-                expected_scope="deploy",
-                consume=False,
-            )
-            if not approval_verified.get("allowed"):
-                AUDIT_LOGGER.record(
-                    tool="s7_plc_deploy_program",
-                    action="human_approval_rejected",
-                    target=target_id,
-                    content_hash=deploy_fingerprint,
-                    success=False,
-                    status="APPROVAL_INVALID",
-                    failure_category=FailureCategory.APPROVAL_INVALID.value,
-                    details={"reason": approval_verified.get("reason")},
-                )
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "APPROVAL_INVALID",
-                        "failure_category": FailureCategory.APPROVAL_INVALID.value,
-                        "target": target_id,
-                        "project_fingerprint": deploy_fingerprint,
-                        "approval_check": approval_verified,
-                        "error": approval_verified.get("message"),
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }, separators=(",", ":"),
-                )
-
-        # ---- GUARDRAIL 0C: Live Machine-Safe-State Tag Interlock (Fail-Closed Before Any Byte Sent) ----
-        safe_interlocks_cfg = SAFETY_GATE.policy.safe_state_interlocks_for(host=host, port=port, rack=rack, slot=slot)
-        safe_interlock_report: Optional[Dict[str, Any]] = None
-        if safe_interlocks_cfg and h_low != "virtual":
-            def _read_interlock_tag(addr: str, dtype: Optional[str]) -> Dict[str, Any]:
-                return runtime_client.read_memory(
-                    address_or_symbol=addr,
-                    data_type=dtype,
-                    host=host,
-                    port=port,
-                    rack=rack,
-                    slot=slot,
-                )
-            safe_interlock_report = evaluate_safe_state_interlocks(safe_interlocks_cfg, _read_interlock_tag)
-            if not safe_interlock_report.get("allowed"):
-                AUDIT_LOGGER.record(
-                    tool="s7_plc_deploy_program",
-                    action="safe_state_interlock_blocked",
-                    target=target_id,
-                    content_hash=deploy_fingerprint,
-                    success=False,
-                    status="SAFE_STATE_INTERLOCK_BLOCKED",
-                    failure_category=FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
-                    details={"failed_interlocks": safe_interlock_report.get("failed_interlocks")},
-                )
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "SAFE_STATE_INTERLOCK_BLOCKED",
-                        "failure_category": FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
-                        "target": target_id,
-                        "safe_state_interlocks": safe_interlock_report,
-                        "error": (
-                            "Physical PLC is NOT in a safe commissioning state. "
-                            "One or more live machine-safe-state interlock tags failed; download aborted before any write."
-                        ),
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }, separators=(",", ":"),
-                )
+        blocked_json, auth_ctx = _authorize_live_plc_actuation(
+            tool="s7_plc_deploy_program",
+            action="tcp_deploy",
+            scope="deploy",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            approval_ticket=approval_ticket,
+            block_names=sorted(blocks_to_deploy.keys()),
+            expected_fingerprint=deploy_fingerprint,
+            expected_block_hashes=block_sha_map,
+            change_request_id=change_request_id,
+            consume_ticket=False,
+            started_at=t0,
+        )
+        if blocked_json:
+            return blocked_json
+        approval_verified: Optional[Dict[str, Any]] = auth_ctx.get("human_approval")
+        safe_interlock_report: Optional[Dict[str, Any]] = auth_ctx.get("safe_state_interlocks")
 
         # ---- GUARDRAIL 1: Mandatory SHA-256 FAT Pass Gate ----
         fat_gate_report: Optional[Dict[str, Any]] = None
@@ -11284,41 +11494,22 @@ def s7_plc_deploy_program(
                     }, separators=(",", ":"),
                 )
 
-        # Atomically consume single-use human Approval Ticket right before executing live transfer
+        # Atomically consume single-use human Approval Ticket in SQLite WAL + write fail-closed audit record
         if approval_ticket and approval_verified and approval_verified.get("allowed"):
-            consumed_res = SAFETY_GATE.ticket_manager.verify_and_consume(
-                approval_ticket,
-                expected_target=target_id,
+            cons_err, consumed_res = _consume_live_plc_ticket(
+                tool="s7_plc_deploy_program",
+                scope="deploy",
+                target_id=target_id,
+                approval_ticket=approval_ticket,
                 expected_fingerprint=deploy_fingerprint,
                 expected_block_hashes=block_sha_map,
-                expected_scope="deploy",
-                consume=True,
+                fail_closed_audit=bool(auth_ctx.get("requires_human_approval")),
+                details={"transport": "tcp", "blocks": sorted(blocks_to_deploy.keys())},
+                started_at=t0,
             )
-            if not consumed_res.get("allowed"):
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "APPROVAL_INVALID",
-                        "failure_category": FailureCategory.APPROVAL_INVALID.value,
-                        "error": consumed_res.get("message"),
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }, separators=(",", ":"),
-                )
+            if cons_err:
+                return cons_err
             approval_verified = consumed_res
-            AUDIT_LOGGER.record(
-                tool="s7_plc_deploy_program",
-                action="human_approval_consumed",
-                target=target_id,
-                content_hash=deploy_fingerprint,
-                actor=str(consumed_res.get("approver_id") or ""),
-                success=True,
-                status="AUTHORIZED",
-                details={
-                    "ticket_id": consumed_res.get("ticket_id"),
-                    "change_request_id": consumed_res.get("change_request_id"),
-                    "reason": consumed_res.get("reason"),
-                },
-            )
 
         # Order blocks safely: SDB -> DB -> SFC -> FC -> SFB -> FB -> OB
         type_priority = {"SDB": 0, "DB": 1, "SFC": 2, "FC": 3, "SFB": 4, "FB": 5, "OB": 6}
@@ -13155,133 +13346,26 @@ def s7_plc_write(
     Enforces Plant Safety Policy locked I/O zones, human approval tickets on production targets,
     and live machine-safe-state interlocks before writing any byte.
     """
-    target_id = f"{host.strip().lower()}:{int(port)}:r{int(rack)}s{int(slot)}"
     addrs_to_write: List[str] = []
     if items is not None:
         addrs_to_write = [str(it.get("address") or "") for it in items if isinstance(it, dict)]
     elif address:
         addrs_to_write = [str(address)]
 
-    # 1. Locked Safety I/O Zone Guard (ALWAYS enforced with byte/word overlap detection!)
-    for wr_addr in addrs_to_write:
-        z_locked, z_info = SAFETY_GATE.policy.check_address_write_locked(wr_addr)
-        if z_locked and z_info:
-            AUDIT_LOGGER.record(
-                tool="s7_plc_write",
-                action="locked_io_write_blocked",
-                target=target_id,
-                success=False,
-                status="SAFETY_POLICY_BLOCKED",
-                failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
-                details=z_info,
-            )
-            return json.dumps(
-                {
-                    "success": False,
-                    "status": "SAFETY_POLICY_BLOCKED",
-                    "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
-                    "locked_zone": z_info,
-                    "error": (
-                        f"Write to '{wr_addr}' blocked by Plant Safety Policy: overlaps locked safety zone "
-                        f"'{z_info['locked_zone']}' ({z_info['label']})."
-                    ),
-                }, separators=(",", ":"),
-            )
-
-    # 2. Cryptographic Human Approval Ticket & Live Safe-State Interlocks on production targets
-    req_human, req_reason = SAFETY_GATE.policy.requires_human_approval(host=host, port=port, rack=rack, slot=slot)
-    if req_human or approval_ticket:
-        if not approval_ticket:
-            AUDIT_LOGGER.record(
-                tool="s7_plc_write",
-                action="human_approval_required",
-                target=target_id,
-                success=False,
-                status="HUMAN_APPROVAL_REQUIRED",
-                failure_category=FailureCategory.APPROVAL_REQUIRED.value,
-                details={"addresses": addrs_to_write, "reason": req_reason},
-            )
-            return json.dumps(
-                {
-                    "success": False,
-                    "status": "HUMAN_APPROVAL_REQUIRED",
-                    "failure_category": FailureCategory.APPROVAL_REQUIRED.value,
-                    "target": target_id,
-                    "error": f"{req_reason} Pass a Senior Engineer signed `approval_ticket` to authorize live writes.",
-                }, separators=(",", ":"),
-            )
-        ver = SAFETY_GATE.ticket_manager.verify_and_consume(
-            approval_ticket,
-            expected_target=target_id,
-            expected_scope="write",
-            consume=False,
-        )
-        if not ver.get("allowed"):
-            AUDIT_LOGGER.record(
-                tool="s7_plc_write",
-                action="human_approval_rejected",
-                target=target_id,
-                success=False,
-                status="APPROVAL_INVALID",
-                failure_category=FailureCategory.APPROVAL_INVALID.value,
-                details={"reason": ver.get("reason")},
-            )
-            return json.dumps(
-                {
-                    "success": False,
-                    "status": "APPROVAL_INVALID",
-                    "failure_category": FailureCategory.APPROVAL_INVALID.value,
-                    "error": ver.get("message"),
-                }, separators=(",", ":"),
-            )
-        safe_interlocks_cfg = SAFETY_GATE.policy.safe_state_interlocks_for(host=host, port=port, rack=rack, slot=slot)
-        if safe_interlocks_cfg and host.strip().lower() != "virtual":
-            def _read_wr_interlock(addr: str, dtype: Optional[str]) -> Dict[str, Any]:
-                return runtime_client.read_memory(address_or_symbol=addr, data_type=dtype, host=host, port=port, rack=rack, slot=slot)
-            il_rep = evaluate_safe_state_interlocks(safe_interlocks_cfg, _read_wr_interlock)
-            if not il_rep.get("allowed"):
-                AUDIT_LOGGER.record(
-                    tool="s7_plc_write",
-                    action="safe_state_interlock_blocked",
-                    target=target_id,
-                    success=False,
-                    status="SAFE_STATE_INTERLOCK_BLOCKED",
-                    failure_category=FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
-                    details={"failed_interlocks": il_rep.get("failed_interlocks")},
-                )
-                return json.dumps(
-                    {
-                        "success": False,
-                        "status": "SAFE_STATE_INTERLOCK_BLOCKED",
-                        "failure_category": FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
-                        "safe_state_interlocks": il_rep,
-                        "error": "Live machine-safe-state interlock failed; write aborted.",
-                    }, separators=(",", ":"),
-                )
-        consumed = SAFETY_GATE.ticket_manager.verify_and_consume(
-            approval_ticket,
-            expected_target=target_id,
-            expected_scope="write",
-            consume=True,
-        )
-        if not consumed.get("allowed"):
-            return json.dumps(
-                {
-                    "success": False,
-                    "status": "APPROVAL_INVALID",
-                    "failure_category": FailureCategory.APPROVAL_INVALID.value,
-                    "error": consumed.get("message"),
-                }, separators=(",", ":"),
-            )
-        AUDIT_LOGGER.record(
-            tool="s7_plc_write",
-            action="human_approval_consumed",
-            target=target_id,
-            actor=str(consumed.get("approver_id") or ""),
-            success=True,
-            status="AUTHORIZED",
-            details={"ticket_id": consumed.get("ticket_id"), "addresses": addrs_to_write},
-        )
+    blocked_json, _ = _authorize_live_plc_actuation(
+        tool="s7_plc_write",
+        action="batch_write" if items is not None else "single_write",
+        scope="write",
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        approval_ticket=approval_ticket,
+        addresses=addrs_to_write,
+        consume_ticket=True,
+    )
+    if blocked_json:
+        return blocked_json
 
     if items is not None:
         return s7_runtime_batch_write(
@@ -13314,8 +13398,22 @@ def s7_plc_cpu_control(
     rack: int = 0,
     slot: int = 2,
     confirm_live_write: bool = False,
+    approval_ticket: Optional[str] = None,
 ) -> str:
     """Dual-guarded remote S7comm CPU operating mode control (`RUN` / `STOP` / `WARM_RESTART`)."""
+    blocked_json, _ = _authorize_live_plc_actuation(
+        tool="s7_plc_cpu_control",
+        action=f"cpu_{(action or 'RUN').strip().lower()}",
+        scope="cpu_control",
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        approval_ticket=approval_ticket,
+        consume_ticket=True,
+    )
+    if blocked_json:
+        return blocked_json
     return s7_runtime_cpu_control(
         action=action,
         host=host,
@@ -13342,6 +13440,7 @@ def s7_plc_snapshot_and_restore_db(
     snapshot_path: Optional[str] = None,
     connection_type: str = "AUTO",
     confirm_live_write: bool = False,
+    approval_ticket: Optional[str] = None,
 ) -> str:
     """
     Live Data Block commissioning safety tool:
@@ -13349,7 +13448,7 @@ def s7_plc_snapshot_and_restore_db(
         `fields`/`db_source` if supplied, and saves a persistent binary + JSON snapshot.
       - `action='migrate_preview'`: Snapshots live `DB<n>` and computes schema-aware migration into `new_fields`/`new_db_source`
         (reporting preserved, added, type-changed, and removed fields) without writing to the PLC.
-      - `action='restore'`: Restores raw DB actual values from `snapshot_path` back to live PLC RAM (dual-guarded).
+      - `action='restore'`: Restores raw DB actual values from `snapshot_path` back to live PLC RAM (dual-guarded + OT Safety Gate).
     """
     act = (action or "snapshot").strip().lower()
     if act == "restore":
@@ -13364,9 +13463,29 @@ def s7_plc_snapshot_and_restore_db(
                     "error": "Restoring live DB actual values requires --mode full, S7_WRITES_ENABLED=true, and confirm_live_write=True.",
                 }, separators=(",", ":"),
             )
-        if not snapshot_path or not Path(snapshot_path).is_file():
+        db_bname = f"DB{int(db_number)}"
+        restore_addrs = [f"{db_bname}.DBB0"]
+        raw: Optional[bytes] = None
+        if snapshot_path and Path(snapshot_path).is_file():
+            raw = Path(snapshot_path).read_bytes()
+            restore_addrs = [f"{db_bname}.DBB{off}" for off in range(max(1, min(len(raw), 4096)))]
+        blocked_json, _ = _authorize_live_plc_actuation(
+            tool="s7_plc_snapshot_and_restore_db",
+            action="restore_db",
+            scope="restore_db",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            approval_ticket=approval_ticket,
+            block_names=[db_bname],
+            addresses=restore_addrs,
+            consume_ticket=True,
+        )
+        if blocked_json:
+            return blocked_json
+        if raw is None:
             return json.dumps({"success": False, "error": f"Snapshot file not found: {snapshot_path}"}, separators=(",", ":"))
-        raw = Path(snapshot_path).read_bytes()
         wr = _write_db_bytes_helper(
             host=host,
             port=port,
@@ -13467,12 +13586,13 @@ def s7_plc_rollback(
     connection_type: str = "AUTO",
     timeout_s: float = 20.0,
     confirm_live_write: bool = False,
+    approval_ticket: Optional[str] = None,
 ) -> str:
     """
     Manages persistent deployment rollback transactions:
       - `action='list'`: Lists recent archived pre-deploy transactions with backed-up blocks & DB snapshots.
       - `action='rollback'`: Restores all backed-up `.mc7` blocks, deletes newly-added blocks, restores live DB
-        actual values, and returns CPU to `RUN` if it was `RUN` before deploy (dual-guarded).
+        actual values, and returns CPU to `RUN` if it was `RUN` before deploy (dual-guarded + OT Safety Gate).
     """
     act = (action or "rollback").strip().lower()
     if act == "list":
@@ -13490,6 +13610,20 @@ def s7_plc_rollback(
                 "error": "Rolling back PLC blocks requires --mode full, S7_WRITES_ENABLED=true, and confirm_live_write=True.",
             }, separators=(",", ":"),
         )
+
+    blocked_json, _ = _authorize_live_plc_actuation(
+        tool="s7_plc_rollback",
+        action="rollback",
+        scope="rollback",
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        approval_ticket=approval_ticket,
+        consume_ticket=True,
+    )
+    if blocked_json:
+        return blocked_json
 
     tx_id = transaction_id
     if not tx_id:
@@ -13562,13 +13696,14 @@ def s7_plc_block_ops(
     connection_type: str = "AUTO",
     timeout_s: float = 20.0,
     confirm_live_write: bool = False,
+    approval_ticket: Optional[str] = None,
 ) -> str:
     """
     Unified online PLC block management over S7comm TCP (or STEP 7 COM station upload):
       - `action='upload'`: Upload a compiled `.mc7` block from CPU RAM/Load memory.
       - `action='upload_station'`: Upload full hardware + program station via STEP 7 COM.
-      - `action='delete'`: Delete an online block (dual-guarded, with pre-delete backup).
-      - `action='copy_ram_to_rom'`: Persist active RAM blocks to MMC/EPROM via `_MODU` (dual-guarded).
+      - `action='delete'`: Delete an online block (dual-guarded + OT Safety Gate, with pre-delete backup).
+      - `action='copy_ram_to_rom'`: Persist active RAM blocks to MMC/EPROM via `_MODU` (dual-guarded + OT Safety Gate).
     """
     act = (action or "upload").strip().lower()
     if act == "upload_station":
@@ -13580,6 +13715,20 @@ def s7_plc_block_ops(
             subnet_type=subnet_type,
         )
     if act == "delete":
+        blocked_json, _ = _authorize_live_plc_actuation(
+            tool="s7_plc_block_ops",
+            action="delete_block",
+            scope="delete_block",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            approval_ticket=approval_ticket,
+            block_names=[block_name] if block_name else [],
+            consume_ticket=True,
+        )
+        if blocked_json:
+            return blocked_json
         return s7_plc_delete_block(
             block_name=block_name or "",
             host=host,
@@ -13592,6 +13741,19 @@ def s7_plc_block_ops(
             confirm_live_write=confirm_live_write,
         )
     if act == "copy_ram_to_rom":
+        blocked_json, _ = _authorize_live_plc_actuation(
+            tool="s7_plc_block_ops",
+            action="copy_ram_to_rom",
+            scope="copy_ram_to_rom",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            approval_ticket=approval_ticket,
+            consume_ticket=True,
+        )
+        if blocked_json:
+            return blocked_json
         return s7_plc_copy_ram_to_rom(
             host=host,
             port=port,
@@ -13844,6 +14006,7 @@ def s7_safety_policy_status(
     act = (action or "summary").strip().lower()
     if act == "summary":
         chain = AuditLogger.verify_chain(AUDIT_LOGGER.log_path)
+        posture = SAFETY_GATE.ticket_manager.signing_posture()
         return _mcp_json(
             {
                 "success": True,
@@ -13851,7 +14014,8 @@ def s7_safety_policy_status(
                 "recent_change_requests": SAFETY_GATE.cr_store.list_recent(limit=min(limit, 10)),
                 "audit_chain_valid": chain["valid"],
                 "audit_entries": chain["entries_checked"],
-                "signing_key_configured": len((os.environ.get("S7_APPROVAL_SIGNING_KEY", "") or "").encode("utf-8")) >= 16,
+                "signing_key_configured": posture["can_verify"],
+                "approval_posture": posture,
             },
             tool_name="s7_safety_policy_status",
         )
@@ -14323,6 +14487,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_init.add_argument("--writes-enabled", action="store_true", default=False)
 
     # Out-of-band Senior PLC Engineer CLI subcommands (NEVER exposed as MCP tools!)
+    sub.add_parser("safety-keygen", help="Generate an asymmetric Ed25519 keypair (public key for MCP server, private key for engineer CLI).")
+
     p_pol = sub.add_parser("safety-policy-init", help="Create an engineer-owned Plant Safety Policy template and print its SHA-256 pin.")
     p_pol.add_argument("--output", default=str(WORKSPACE_DIR / "safety_policy.json"))
     p_pol.add_argument("--plant-name", default="SIMATIC-Plant-Line-01")
@@ -14330,12 +14496,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pol.add_argument("--host", default="192.168.0.10")
     p_pol.add_argument("--port", type=int, default=102)
 
+    p_rev = sub.add_parser("review-change", help="Render the 60-second Markdown Change Review Dossier for a staged change request.")
+    p_rev.add_argument("--request", required=True, help="Staged change_request_id (cr_<12hex>).")
+
     p_app = sub.add_parser("approve-change", help="Out-of-band Senior Engineer sign-off: mint a single-use cryptographic Approval Ticket.")
     p_app.add_argument("--request", required=True, help="Staged change_request_id (cr_<12hex>).")
     p_app.add_argument("--approver", required=True, help="Senior PLC Engineer identity (e.g., 'J.Mueller').")
     p_app.add_argument("--reason", required=True, help="Engineering review rationale.")
     p_app.add_argument("--ttl-minutes", type=int, default=None, help="Ticket validity window in minutes (default: policy TTL).")
-    p_app.add_argument("--scope", choices=["deploy", "write", "any"], default="deploy")
+    p_app.add_argument(
+        "--scope",
+        choices=["deploy", "write", "cpu_control", "delete_block", "copy_ram_to_rom", "restore_db", "rollback", "any"],
+        default="deploy",
+    )
 
     p_rej = sub.add_parser("reject-change", help="Out-of-band Senior Engineer rejection or ticket revocation.")
     p_rej.add_argument("--request", default=None, help="change_request_id to reject.")
@@ -14377,6 +14550,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         )
         return 0
+
+    if args.command == "safety-keygen":
+        kp = ed25519_keygen()
+        print(
+            minify_json({
+                "ok": True,
+                "algorithm": kp["algorithm"],
+                "public_key": kp["public_key"],
+                "private_key": kp["private_key"],
+                "public_key_fingerprint": kp["public_key_fingerprint"],
+                "mcp_server_env": f"S7_APPROVAL_PUBLIC_KEY={kp['public_key']}",
+                "engineer_workstation_env": f"S7_APPROVAL_PRIVATE_KEY={kp['private_key']}",
+            })
+        )
+        return 0
+
+    if args.command == "review-change":
+        try:
+            rec = SAFETY_GATE.cr_store.load(args.request)
+            md_path = rec.get("dossier_markdown_path")
+            if md_path and Path(md_path).is_file():
+                print(Path(md_path).read_text(encoding="utf-8"))
+            else:
+                print(render_human_review_dossier(rec))
+            return 0
+        except Exception as exc:
+            print(minify_json({"ok": False, "error": str(exc)}))
+            return 1
 
     if args.command == "safety-policy-init":
         out_p = Path(args.output).expanduser().resolve()

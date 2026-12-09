@@ -15,6 +15,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None  # type: ignore[assignment]
+
 
 class AccessMode(str, Enum):
     """Access posture for the MCP server (precedence: CLI > ENV > default)."""
@@ -52,6 +57,7 @@ class FailureCategory(str, Enum):
     APPROVAL_INVALID = "approval_invalid"
     SAFE_STATE_INTERLOCK_FAILED = "safe_state_interlock_failed"
     POLICY_INTEGRITY_ERROR = "policy_integrity_error"
+    AUDIT_WRITE_FAILED = "audit_write_failed"
     GUI_MODAL_BLOCKED = "gui_modal_blocked"
     INTERNAL_ERROR = "internal_error"
 
@@ -202,6 +208,7 @@ class AuditLogger:
         latency_ms: Optional[float] = None,
         actor: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
+        fail_closed: bool = False,
     ) -> None:
         base_entry: Dict[str, Any] = {
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -224,9 +231,14 @@ class AuditLogger:
             base_entry["details"] = details
 
         with self._lock:
+            lock_fh = None
             try:
                 path = self.log_path
                 path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = path.parent / f".{path.name}.lock"
+                if _fcntl is not None:
+                    lock_fh = lock_path.open("a+", encoding="utf-8")
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
                 prev_seq, prev_hash = self._read_tail_state(path)
                 body = {"seq": prev_seq + 1, "prev_hash": prev_hash, **base_entry}
                 entry_hash = self._compute_entry_hash(prev_hash, body)
@@ -237,9 +249,23 @@ class AuditLogger:
                 line = json.dumps(full_entry, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
                 with path.open("a", encoding="utf-8") as fh:
                     fh.write(line)
-            except Exception:
-                # Audit logging must never crash an industrial safety path
-                pass
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception as exc:
+                if fail_closed:
+                    raise RuntimeError(f"Fail-closed IEC 62443 audit write failed: {exc}") from exc
+                # Non-critical telemetry writes never crash read-only tool calls
+            finally:
+                if lock_fh is not None:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    try:
+                        lock_fh.close()
+                    except Exception:
+                        pass
 
     @classmethod
     def verify_chain(cls, log_path: Path) -> Dict[str, Any]:

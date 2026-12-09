@@ -34,6 +34,7 @@ from pathlib import Path
 
 import simatic_s7_mcp_server as srv
 from simatic_s7_mcp import (
+    ApprovalTicketManager,
     AuditLogger,
     EnhancedS7LoopbackServer,
     MC7_OP_BE,
@@ -46,6 +47,10 @@ from simatic_s7_mcp import (
     build_mc7_block,
     compute_project_fingerprint,
     create_default_plant_policy,
+    ed25519_keygen,
+    ed25519_public_key_from_private,
+    ed25519_sign,
+    ed25519_verify,
     prove_safety_invariants,
     run_shadow_replay,
 )
@@ -496,6 +501,420 @@ class TestProductionTCPHumanSignOffAndSafeStateInterlocks(unittest.TestCase):
         with redirect_stdout(buf2):
             rc_tamper = srv.main(["audit-verify", "--log-path", str(srv.AUDIT_LOGGER.log_path)])
         self.assertEqual(rc_tamper, 2)
+
+
+class TestHardenedEd25519SQLiteBackdoorsAndLoweredIR(unittest.TestCase):
+    """P0+P1 production hardening tests: RFC 8032 Ed25519, fail-closed SQLite WAL & audit, 5 closed backdoors, lowered IR."""
+
+    def test_rfc8032_ed25519_official_test_vector_and_malleability_rejection(self) -> None:
+        # RFC 8032 Section 7.1 Test Vector 1 (empty message)
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        expected_pub = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        expected_sig = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        derived_pub = ed25519_public_key_from_private(seed)
+        self.assertEqual(derived_pub, expected_pub)
+        sig = ed25519_sign(b"", seed)
+        self.assertEqual(sig, expected_sig)
+        self.assertTrue(ed25519_verify(b"", sig, expected_pub))
+        # 1-bit tamper in message or signature MUST fail
+        self.assertFalse(ed25519_verify(b"x", sig, expected_pub))
+        bad_sig = bytearray(sig)
+        bad_sig[0] ^= 0x01
+        self.assertFalse(ed25519_verify(b"", bytes(bad_sig), expected_pub))
+        # Non-canonical S >= L MUST fail (prevents signature malleability)
+        malleable = sig[:32] + ((1 << 252) + 27742317777372353535851937790883648493).to_bytes(32, "little")
+        self.assertFalse(ed25519_verify(b"", malleable, expected_pub))
+
+    def test_lowered_ir_static_hazards_catches_opn_db_symbols_and_scl_loops(self) -> None:
+        policy = PlantSafetyPolicy(create_default_plant_policy())
+        evasion_blocks = {
+            "OB1": (
+                "ORGANIZATION_BLOCK OB 1\nBEGIN\n"
+                "  OPN DB 99;\n"
+                "  A I 0.1;\n"
+                "  = DBX 0.0;\n"  # Lowered to DB99.DBX0.0 -> overlaps locked DB99.DBB0!
+                '  = "SafetyRelay";\n'  # Lowered via symbol table -> Q0.7!
+                "END_ORGANIZATION_BLOCK\n"
+            ),
+            "FC1": (
+                "FUNCTION FC 1 : VOID\nBEGIN\n"
+                "  WHILE TRUE DO\n"
+                "    M0.0 := TRUE;\n"
+                "  END_WHILE;\n"
+                "END_FUNCTION\n"
+            ),
+            "FC2": (
+                "FUNCTION FC 2 : VOID\nBEGIN\n"
+                "  A I 0.1;\n"
+                "  = DBX 4.0;\n"  # Bare DB write without OPN DB -> UNQUALIFIED_DB_WRITE!
+                "END_FUNCTION\n"
+            ),
+        }
+        symbols = [{"name": "SafetyRelay", "address": "Q0.7", "data_type": "BOOL"}]
+        res = analyze_static_hazards(evasion_blocks, policy, symbols=symbols)
+        self.assertFalse(res["passed"])
+        codes = [h["code"] for h in res["blocking_hazards"]]
+        self.assertGreaterEqual(codes.count("LOCKED_SAFETY_IO_WRITE"), 2, res["blocking_hazards"])
+        self.assertIn("UNBOUNDED_SCL_LOOP", codes)
+        self.assertIn("UNQUALIFIED_DB_WRITE", codes)
+        self.assertGreaterEqual(res["symbols_resolved_count"], 1)
+        self.assertGreaterEqual(res["opn_db_lowered_count"], 1)
+
+    def test_bounded_invariant_checker_discloses_input_truncation_honestly(self) -> None:
+        policy = PlantSafetyPolicy(create_default_plant_policy())
+        # 10 boolean inputs -> exceeds 8-input exhaustive cap; MUST disclose truncation honestly!
+        wide_ob1 = (
+            "ORGANIZATION_BLOCK OB 1\nBEGIN\n"
+            "  A I 0.0;\n  A I 0.1;\n  A I 0.2;\n  A I 0.3;\n  A I 0.4;\n"
+            "  A I 0.5;\n  A I 0.6;\n  A I 0.7;\n  A I 1.0;\n  A I 1.1;\n"
+            "  = Q 0.0;\n"
+            "END_ORGANIZATION_BLOCK\n"
+        )
+        rep = prove_safety_invariants({"OB1": wide_ob1}, policy, max_exhaustive_inputs=8, fuzz_cycles=30)
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["verification_kind"], "bounded_state_space_checker_and_fuzzer")
+        self.assertTrue(rep["inputs_truncated"])
+        self.assertEqual(len(rep["inputs_swept"]), 8)
+        self.assertEqual(len(rep["omitted_inputs"]), 2)
+        self.assertIn("not an IEC 61508 SIL-rated", rep["scope_disclaimer"])
+
+    def test_fail_closed_sqlite_wal_corruption_and_audit_write_failure(self) -> None:
+        kp = ed25519_keygen()
+        orig_priv = os.environ.get("S7_APPROVAL_PRIVATE_KEY")
+        orig_pub = os.environ.get("S7_APPROVAL_PUBLIC_KEY")
+        orig_hmac = os.environ.get("S7_APPROVAL_SIGNING_KEY")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                mgr = ApprovalTicketManager(tmp_p / "tickets.db")
+                # Sign with private key
+                os.environ["S7_APPROVAL_PRIVATE_KEY"] = kp["private_key"]
+                os.environ.pop("S7_APPROVAL_PUBLIC_KEY", None)
+                os.environ.pop("S7_APPROVAL_SIGNING_KEY", None)
+                issued = mgr.issue_ticket(
+                    change_request_id="cr_aabbccddeeff",
+                    project_fingerprint="fp1",
+                    target="127.0.0.1:102:r0s2",
+                    block_hashes={"*": "*"},
+                    approver_id="E.Safety",
+                    reason="Routine check",
+                )
+                self.assertEqual(issued["algorithm"], "Ed25519")
+                self.assertTrue(issued["approval_ticket"].startswith("s7edv2."))
+
+                # Switch to public-key-only MCP server mode -> CANNOT sign, CAN verify!
+                os.environ.pop("S7_APPROVAL_PRIVATE_KEY", None)
+                os.environ["S7_APPROVAL_PUBLIC_KEY"] = kp["public_key"]
+                posture = mgr.signing_posture()
+                self.assertEqual(posture["mode"], "ed25519_public_only")
+                self.assertFalse(posture["can_sign"])
+                self.assertTrue(posture["can_verify"])
+                with self.assertRaises(RuntimeError):
+                    mgr.issue_ticket(
+                        change_request_id="cr_aabbccddeeff",
+                        project_fingerprint="fp1",
+                        target="127.0.0.1:102:r0s2",
+                        block_hashes={"*": "*"},
+                        approver_id="RogueAI",
+                        reason="Attempted forge",
+                    )
+
+                # Legacy HMAC ticket MUST be rejected when server enforces Ed25519 public key!
+                legacy_reject = mgr.verify_and_consume(
+                    "s7apv1.eyJmYWtlIjoxfQ.deadbeef",
+                    expected_target="127.0.0.1:102:r0s2",
+                )
+                self.assertFalse(legacy_reject["allowed"])
+                self.assertEqual(legacy_reject["reason"], "legacy_hmac_disabled_ed25519_required")
+
+                # Corrupt SQLite WAL database file -> MUST FAIL CLOSED!
+                mgr.db_path.write_bytes(b"NOT_A_VALID_SQLITE_DATABASE_HEADER_CORRUPT_1234567890")
+                corrupt_res = mgr.verify_and_consume(
+                    issued["approval_ticket"],
+                    expected_target="127.0.0.1:102:r0s2",
+                    expected_fingerprint="fp1",
+                )
+                self.assertFalse(corrupt_res["allowed"])
+                self.assertEqual(corrupt_res["reason"], "ticket_ledger_corrupt_fail_closed")
+
+                # Fail-closed AuditLogger raises RuntimeError when target path is unwritable
+                blocker_file = tmp_p / "not_a_dir"
+                blocker_file.write_text("file", encoding="utf-8")
+                bad_audit = AuditLogger(blocker_file / "audit.jsonl")
+                with self.assertRaises(RuntimeError):
+                    bad_audit.record(
+                        tool="s7_plc_deploy_program",
+                        action="human_approval_consumed",
+                        success=True,
+                        status="AUTHORIZED",
+                        fail_closed=True,
+                    )
+        finally:
+            for k, v in (
+                ("S7_APPROVAL_PRIVATE_KEY", orig_priv),
+                ("S7_APPROVAL_PUBLIC_KEY", orig_pub),
+                ("S7_APPROVAL_SIGNING_KEY", orig_hmac),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_all_five_live_plc_backdoors_closed_with_ed25519_public_only_server(self) -> None:
+        orig_mode = srv.ACTIVE_ACCESS_MODE
+        orig_writes = os.environ.get("S7_WRITES_ENABLED")
+        orig_priv = os.environ.get("S7_APPROVAL_PRIVATE_KEY")
+        orig_pub = os.environ.get("S7_APPROVAL_PUBLIC_KEY")
+        orig_hmac = os.environ.get("S7_APPROVAL_SIGNING_KEY")
+        orig_gate = srv.SAFETY_GATE
+        orig_audit = srv.AUDIT_LOGGER.log_path
+
+        plc = VirtualS7PLC()
+        plc.cpu_mode = "RUN"
+        raw_db10, _ = build_db_mc7_block(
+            db_number=10,
+            fields=[
+                {"name": "MachineSafeForDownload", "type": "BOOL", "initial": False},
+                {"name": "LineSpeed", "type": "REAL", "initial": 12.5},
+            ],
+        )
+        plc.mc7_blocks["DB10"] = raw_db10
+        plc.dbs[10] = bytearray(raw_db10[36:])
+        plc.write_address("DB10.DBX0.0", False, data_type="BOOL")
+        plc.write_address("DB10.DBD2", 12.5, data_type="REAL")
+        plc.mc7_blocks["OB1"] = build_mc7_block("OB", 1, b"\x00\x00" + MC7_OP_BE, author="PLANT", symbolic_name="OB1")
+
+        loopback = EnhancedS7LoopbackServer(host="127.0.0.1", port=0, plc=plc, max_pdu=240)
+        port = loopback.start()
+        srv.runtime_client.pool.close_all()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                srv.AUDIT_LOGGER.set_log_path(tmp_p / "audit.jsonl")
+                os.environ["S7_WRITES_ENABLED"] = "true"
+                os.environ.pop("S7_APPROVAL_SIGNING_KEY", None)
+                srv.set_access_mode("full")
+
+                policy = PlantSafetyPolicy(
+                    create_default_plant_policy(
+                        plant_name="Prod-Press-09",
+                        production_host="127.0.0.1",
+                        production_port=port,
+                    )
+                )
+                srv.SAFETY_GATE = OTSafetyGate(tmp_p / "ws", policy=policy)
+
+                # 1. Generate asymmetric Ed25519 keypair via CLI `safety-keygen`
+                kbuf = io.StringIO()
+                with redirect_stdout(kbuf):
+                    rc_k = srv.main(["safety-keygen"])
+                self.assertEqual(rc_k, 0, kbuf.getvalue())
+                kp = json.loads(kbuf.getvalue().strip())
+                self.assertTrue(kp["ok"])
+                self.assertTrue(kp["public_key"].startswith("ed25519_pub:"))
+                self.assertTrue(kp["private_key"].startswith("ed25519_priv:"))
+
+                # Configure MCP server with PUBLIC KEY ONLY (zero private key!)
+                os.environ["S7_APPROVAL_PUBLIC_KEY"] = kp["public_key"]
+                os.environ.pop("S7_APPROVAL_PRIVATE_KEY", None)
+
+                # Backdoor 1: `s7_plc_deploy_program(transport="com")` -> BLOCKED!
+                com_locked = json.loads(
+                    srv.s7_plc_deploy_program(
+                        host="127.0.0.1",
+                        port=port,
+                        transport="com",
+                        blocks=["FB_ESTOP"],
+                        confirm_live_write=True,
+                    )
+                )
+                self.assertFalse(com_locked["success"])
+                self.assertEqual(com_locked["status"], "SAFETY_POLICY_BLOCKED")
+
+                com_no_tkt = json.loads(
+                    srv.s7_plc_deploy_program(
+                        host="127.0.0.1",
+                        port=port,
+                        transport="com",
+                        blocks=["OB1"],
+                        confirm_live_write=True,
+                    )
+                )
+                self.assertFalse(com_no_tkt["success"])
+                self.assertEqual(com_no_tkt["status"], "HUMAN_APPROVAL_REQUIRED")
+
+                # Backdoor 2: `s7_plc_cpu_control(action="STOP")` -> BLOCKED without ticket!
+                cpu_no_tkt = json.loads(
+                    srv.s7_plc_cpu_control(action="STOP", host="127.0.0.1", port=port, confirm_live_write=True)
+                )
+                self.assertFalse(cpu_no_tkt["success"])
+                self.assertEqual(cpu_no_tkt["status"], "HUMAN_APPROVAL_REQUIRED")
+                self.assertEqual(plc.cpu_mode, "RUN")
+
+                # Backdoor 3: `s7_plc_block_ops(action="delete" | "copy_ram_to_rom")` -> BLOCKED!
+                del_fblock = json.loads(
+                    srv.s7_plc_block_ops(
+                        action="delete", block_name="FB_ESTOP", host="127.0.0.1", port=port, confirm_live_write=True
+                    )
+                )
+                self.assertFalse(del_fblock["success"])
+                self.assertEqual(del_fblock["status"], "SAFETY_POLICY_BLOCKED")
+
+                del_sdb = json.loads(
+                    srv.s7_plc_block_ops(
+                        action="delete", block_name="DB99", host="127.0.0.1", port=port, confirm_live_write=True
+                    )
+                )
+                self.assertFalse(del_sdb["success"])
+                self.assertEqual(del_sdb["status"], "SAFETY_POLICY_BLOCKED")
+
+                del_ob1 = json.loads(
+                    srv.s7_plc_block_ops(
+                        action="delete", block_name="OB1", host="127.0.0.1", port=port, confirm_live_write=True
+                    )
+                )
+                self.assertFalse(del_ob1["success"])
+                self.assertEqual(del_ob1["status"], "HUMAN_APPROVAL_REQUIRED")
+
+                ram2rom = json.loads(
+                    srv.s7_plc_block_ops(
+                        action="copy_ram_to_rom", host="127.0.0.1", port=port, confirm_live_write=True
+                    )
+                )
+                self.assertFalse(ram2rom["success"])
+                self.assertEqual(ram2rom["status"], "HUMAN_APPROVAL_REQUIRED")
+
+                # Backdoor 4: `s7_plc_snapshot_and_restore_db(action="restore")` -> BLOCKED!
+                snap_file = tmp_p / "db_snap.bin"
+                snap_file.write_bytes(b"\x01\x02\x03\x04")
+                restore_db99 = json.loads(
+                    srv.s7_plc_snapshot_and_restore_db(
+                        db_number=99,
+                        action="restore",
+                        host="127.0.0.1",
+                        port=port,
+                        snapshot_path=str(snap_file),
+                        confirm_live_write=True,
+                    )
+                )
+                self.assertFalse(restore_db99["success"])
+                self.assertEqual(restore_db99["status"], "SAFETY_POLICY_BLOCKED")
+
+                restore_db10 = json.loads(
+                    srv.s7_plc_snapshot_and_restore_db(
+                        db_number=10,
+                        action="restore",
+                        host="127.0.0.1",
+                        port=port,
+                        snapshot_path=str(snap_file),
+                        confirm_live_write=True,
+                    )
+                )
+                self.assertFalse(restore_db10["success"])
+                self.assertEqual(restore_db10["status"], "HUMAN_APPROVAL_REQUIRED")
+
+                # Backdoor 5: `s7_plc_rollback(action="rollback")` -> BLOCKED without ticket!
+                rb_no_tkt = json.loads(
+                    srv.s7_plc_rollback(action="rollback", host="127.0.0.1", port=port, confirm_live_write=True)
+                )
+                self.assertFalse(rb_no_tkt["success"])
+                self.assertEqual(rb_no_tkt["status"], "HUMAN_APPROVAL_REQUIRED")
+
+                # Now stage a safe change request, inspect via CLI `review-change`, and sign Ed25519 `cpu_control` ticket!
+                staged = json.loads(
+                    srv.s7_safety_evaluate_change(
+                        project_name="Press09",
+                        blocks={"OB1": SAFE_CONVEYOR_OB1},
+                        host="127.0.0.1",
+                        port=port,
+                        fuzz_cycles=30,
+                    )
+                )
+                self.assertTrue(staged["success"], staged)
+                cr_id = staged["change_request_id"]
+
+                # CLI `review-change` renders full Markdown dossier
+                rbuf = io.StringIO()
+                with redirect_stdout(rbuf):
+                    rc_rev = srv.main(["review-change", "--request", cr_id])
+                self.assertEqual(rc_rev, 0)
+                self.assertIn("OT Change Review Dossier", rbuf.getvalue())
+                self.assertIn("Bounded Safety Invariant Verification", rbuf.getvalue())
+
+                # Engineer workstation signs `cpu_control` ticket using PRIVATE key (then clear private key again!)
+                os.environ["S7_APPROVAL_PRIVATE_KEY"] = kp["private_key"]
+                abuf = io.StringIO()
+                with redirect_stdout(abuf):
+                    rc_app = srv.main([
+                        "approve-change",
+                        "--request", cr_id,
+                        "--approver", "K.Schmidt",
+                        "--reason", "Planned maintenance CPU STOP",
+                        "--scope", "cpu_control",
+                    ])
+                self.assertEqual(rc_app, 0, abuf.getvalue())
+                signed = json.loads(abuf.getvalue().strip())
+                self.assertEqual(signed["algorithm"], "Ed25519")
+                ed_ticket = signed["approval_ticket"]
+                self.assertTrue(ed_ticket.startswith("s7edv2."))
+                os.environ.pop("S7_APPROVAL_PRIVATE_KEY", None)
+
+                # While machine is RUNNING -> even a valid Ed25519 ticket is BLOCKED by live safe-state interlocks!
+                cpu_busy = json.loads(
+                    srv.s7_plc_cpu_control(
+                        action="STOP",
+                        host="127.0.0.1",
+                        port=port,
+                        confirm_live_write=True,
+                        approval_ticket=ed_ticket,
+                    )
+                )
+                self.assertFalse(cpu_busy["success"])
+                self.assertEqual(cpu_busy["status"], "SAFE_STATE_INTERLOCK_BLOCKED")
+                self.assertEqual(plc.cpu_mode, "RUN")
+
+                # Put machine into safe standstill -> Ed25519 public-key-only MCP server authorizes CPU STOP!
+                plc.write_address("DB10.DBX0.0", True, data_type="BOOL")
+                plc.write_address("DB10.DBD2", 0.0, data_type="REAL")
+                cpu_ok = json.loads(
+                    srv.s7_plc_cpu_control(
+                        action="STOP",
+                        host="127.0.0.1",
+                        port=port,
+                        confirm_live_write=True,
+                        approval_ticket=ed_ticket,
+                    )
+                )
+                self.assertTrue(cpu_ok.get("ok") or cpu_ok.get("success"), cpu_ok)
+                self.assertEqual(plc.cpu_mode, "STOP")
+
+                # Verify status reports `ed25519_public_only` and NEVER leaks private key
+                status_raw = srv.s7_safety_policy_status(action="summary")
+                self.assertNotIn(kp["private_key"], status_raw)
+                st_obj = json.loads(status_raw)
+                self.assertEqual(st_obj["approval_posture"]["mode"], "ed25519_public_only")
+                self.assertFalse(st_obj["approval_posture"]["can_sign"])
+                self.assertTrue(st_obj["approval_posture"]["can_verify"])
+        finally:
+            srv.runtime_client.pool.close_all()
+            loopback.stop()
+            srv.SAFETY_GATE = orig_gate
+            srv.AUDIT_LOGGER.set_log_path(orig_audit)
+            srv.ACTIVE_ACCESS_MODE = orig_mode
+            for k, v in (
+                ("S7_WRITES_ENABLED", orig_writes),
+                ("S7_APPROVAL_PRIVATE_KEY", orig_priv),
+                ("S7_APPROVAL_PUBLIC_KEY", orig_pub),
+                ("S7_APPROVAL_SIGNING_KEY", orig_hmac),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":
