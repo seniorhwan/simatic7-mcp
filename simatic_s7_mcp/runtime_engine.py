@@ -1068,6 +1068,115 @@ class S7ConnectionPool:
             "items": results,
         }
 
+    def read_raw_db_bytes(
+        self,
+        host: str,
+        db_number: int,
+        length: int,
+        start: int = 0,
+        port: int = 102,
+        rack: int = 0,
+        slot: int = 2,
+        timeout_s: float = 3.0,
+        connection_type: str = "AUTO",
+    ) -> bytes:
+        """Read a contiguous byte range from a live online Data Block across negotiated S7comm PDUs."""
+        total = max(0, int(length))
+        if total == 0:
+            return b""
+        conn = self.acquire(host, port, rack, slot, timeout_s=timeout_s, connection_type=connection_type)
+        chunk_max = max(16, int(conn.negotiated_pdu) - 24)
+        out = bytearray()
+        offset = int(start)
+        remaining = total
+        while remaining > 0:
+            take = min(remaining, chunk_max)
+            addr = ParsedS7Address(
+                raw=f"DB{int(db_number)}.DBB{offset}",
+                area="DB",
+                area_code=0x84,
+                db_number=int(db_number),
+                byte_offset=offset,
+                bit_offset=0,
+                data_type="BYTES",
+                byte_length=take,
+            )
+            _, err, _, data = self._exchange(
+                host, port, rack, slot,
+                lambda ref, _a=addr: build_batch_read_pdu([_a], ref),
+                timeout_s=timeout_s,
+                connection_type=connection_type,
+            )
+            if err != 0:
+                raise RuntimeError(f"S7 Read DB{db_number} failed with error 0x{err:04X}")
+            if len(data) < 4:
+                raise RuntimeError(f"Truncated S7 Read DB{db_number} response")
+            ret_code, t_size, raw_len = struct.unpack(">BBH", data[:4])
+            if ret_code != 0xFF:
+                raise RuntimeError(f"S7 Read DB{db_number}@{offset} returned code 0x{ret_code:02X}")
+            byte_len = (raw_len + 7) // 8 if t_size in (0x03, 0x04) else raw_len
+            payload = data[4:4 + byte_len]
+            if len(payload) < take:
+                payload = payload + b"\x00" * (take - len(payload))
+            out.extend(payload[:take])
+            offset += take
+            remaining -= take
+        return bytes(out)
+
+    def write_raw_db_bytes(
+        self,
+        host: str,
+        db_number: int,
+        payload: bytes,
+        start: int = 0,
+        port: int = 102,
+        rack: int = 0,
+        slot: int = 2,
+        timeout_s: float = 3.0,
+        connection_type: str = "AUTO",
+    ) -> Dict[str, Any]:
+        """Write a contiguous byte range to a live online Data Block across negotiated S7comm PDUs."""
+        raw = bytes(payload or b"")
+        if not raw:
+            return {"ok": True, "db_number": int(db_number), "bytes_written": 0, "pdu_count": 0}
+        conn = self.acquire(host, port, rack, slot, timeout_s=timeout_s, connection_type=connection_type)
+        chunk_max = max(16, int(conn.negotiated_pdu) - 36)
+        offset = int(start)
+        pos = 0
+        pdu_count = 0
+        while pos < len(raw):
+            chunk = raw[pos:pos + chunk_max]
+            addr = ParsedS7Address(
+                raw=f"DB{int(db_number)}.DBB{offset}",
+                area="DB",
+                area_code=0x84,
+                db_number=int(db_number),
+                byte_offset=offset,
+                bit_offset=0,
+                data_type="BYTES",
+                byte_length=len(chunk),
+            )
+            pdu_count += 1
+            _, err, _, data = self._exchange(
+                host, port, rack, slot,
+                lambda ref, _a=addr, _c=chunk: build_batch_write_pdu([(_a, _c)], ref),
+                timeout_s=timeout_s,
+                connection_type=connection_type,
+            )
+            if err != 0:
+                raise RuntimeError(f"S7 Write DB{db_number} failed with error 0x{err:04X}")
+            rc = data[0] if data else 0x00
+            if rc != 0xFF:
+                raise RuntimeError(f"S7 Write DB{db_number}@{offset} returned code 0x{rc:02X}")
+            offset += len(chunk)
+            pos += len(chunk)
+        return {
+            "ok": True,
+            "db_number": int(db_number),
+            "bytes_written": len(raw),
+            "pdu_count": pdu_count,
+        }
+
     def read_szl_diagnostics(
         self,
         host: str,
@@ -2482,6 +2591,47 @@ class VirtualS7PLC:
         self.ob35_count: int = 0
         self.ob35_interval_ms: int = 100
         self._ob35_accum_ms: int = 0
+        self.clock_memory_byte: Optional[int] = None
+
+    def inject_diag_event(
+        self,
+        event_id: int,
+        *,
+        priority_class: int = 0x01,
+        ob_number: int = 1,
+        info1: int = 0,
+        info2: int = 0,
+    ) -> None:
+        """Prepends an authentic Siemens SZL 0x00A0 diagnostic buffer record (newest first)."""
+        with self._lock:
+            self.diagnostics.insert(
+                0,
+                {
+                    "event_id": int(event_id) & 0xFFFF,
+                    "priority_class": int(priority_class) & 0xFF,
+                    "ob_number": int(ob_number) & 0xFF,
+                    "info1": int(info1) & 0xFFFF,
+                    "info2": int(info2) & 0xFFFFFFFF,
+                },
+            )
+            if len(self.diagnostics) > 100:
+                self.diagnostics = self.diagnostics[:100]
+
+    def _update_clock_memory_byte(self) -> None:
+        """Updates configured Siemens S7 Clock Memory Byte (Bit 0=10Hz .. Bit 7=0.5Hz)."""
+        if self.clock_memory_byte is None:
+            return
+        mb = int(self.clock_memory_byte)
+        if not (0 <= mb < len(self.areas["M"])):
+            return
+        # Authentic Siemens S7-300/400 clock memory bit periods (ms)
+        periods_ms = (100, 200, 400, 500, 800, 1000, 1600, 2000)
+        val = 0
+        t = self.sim_time_ms
+        for bit_idx, period in enumerate(periods_ms):
+            if (t % period) < (period // 2):
+                val |= 1 << bit_idx
+        self.areas["M"][mb] = val
 
     def store_mc7_block(self, block_name: str, raw_bytes: bytes) -> Dict[str, Any]:
         """Store a downloaded MC7 binary block image in VirtualS7PLC memory (mirroring DB data into self.dbs)."""
@@ -3943,6 +4093,7 @@ class VirtualS7PLC:
             entry_up = re.sub(r"\s+", "", entry_block.strip().upper())
             for _ in range(max(1, int(cycles))):
                 self.sim_time_ms += self._current_tick_ms
+                self._update_clock_memory_byte()
                 self._advance_timers(self._current_tick_ms)
                 self._execute_block(entry_block)
                 if entry_up == "OB35":
@@ -4063,6 +4214,8 @@ class EnhancedS7LoopbackServer:
         self._server: Optional[socketserver.ThreadingTCPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port: int = port
+        # Optional test hook: {"OB1": (0x4562, "STOP")} triggers one-shot CPU fault on _INSE
+        self.fault_on_insert_blocks: Dict[str, Tuple[int, str]] = {}
 
     @staticmethod
     def _collect_plc_blocks(plc_ref: VirtualS7PLC) -> Dict[str, List[int]]:
@@ -4087,6 +4240,7 @@ class EnhancedS7LoopbackServer:
         allowed_conn_codes = self.allowed_connection_types
         allowed_rs = self.allowed_rack_slots
         collect_blocks = self._collect_plc_blocks
+        fault_hooks = self.fault_on_insert_blocks
 
         class _Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
@@ -4345,6 +4499,11 @@ class EnhancedS7LoopbackServer:
                                         blk_key = f"{bt}{int(num_s)}" if (bt and num_s.isdigit()) else None
                                         if blk_key and blk_key in pending_passive:
                                             plc_ref.store_mc7_block(blk_key, pending_passive.pop(blk_key))
+                                            if blk_key in fault_hooks:
+                                                ev_id, target_mode = fault_hooks.pop(blk_key)
+                                                plc_ref.inject_diag_event(0x2522, ob_number=121, info1=1)
+                                                plc_ref.inject_diag_event(ev_id, ob_number=121, info1=1)
+                                                plc_ref.set_mode(target_mode)
                                         else:
                                             err_hi, err_lo = 0xD2, 0x0E
                                     else:

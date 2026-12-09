@@ -306,12 +306,12 @@ class TestPhysicalPlcProtocolAndHistorian(unittest.TestCase):
 
     def test_new_mcp_tools_registered_with_annotations(self) -> None:
         expected = (
-            "s7_plc_connection_check",
-            "s7_runtime_list_online_blocks",
+            "s7_plc_diagnose_connectivity",
+            "s7_plc_diagnose_faults",
             "s7_collect_plc_data",
         )
-        if hasattr(srv.mcp, "_tool_manager"):
-            tools = {t.name: t.annotations for t in srv.mcp._tool_manager.list_tools()}
+        if hasattr(srv.DIRECT_MCP, "_tool_manager"):
+            tools = {t.name: t.annotations for t in srv.DIRECT_MCP._tool_manager.list_tools()}
             for name in expected:
                 self.assertIn(name, tools, f"Missing registered MCP tool: {name}")
                 ann = tools[name]
@@ -319,7 +319,7 @@ class TestPhysicalPlcProtocolAndHistorian(unittest.TestCase):
                 ro = ann.readOnlyHint if hasattr(ann, "readOnlyHint") else ann.get("readOnlyHint")
                 self.assertTrue(ro)
         else:
-            tools_map = getattr(srv.mcp, "_tools", {})
+            tools_map = getattr(srv.DIRECT_MCP, "_tools", {})
             for name in expected:
                 self.assertIn(name, tools_map, f"Missing registered MCP tool: {name}")
                 ann = tools_map[name].get("annotations")

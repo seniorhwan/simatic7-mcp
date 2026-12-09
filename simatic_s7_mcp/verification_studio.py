@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .autonomous_pipeline import FatGateLedger, compute_project_fingerprint
 from .contracts import compute_content_hash
 from .runtime_engine import VirtualS7PLC, parse_s7_address
 
@@ -1293,6 +1294,8 @@ class SiemensVerificationSession:
 
         # Automated FAT Suite & Last Results
         self.fat_suite: List[Dict[str, Any]] = []
+        self.project_fingerprint: str = ""
+        self._hw_cfg_text: Optional[str] = None
         self.fat_results: Dict[str, Any] = {"executed": False, "passed": False, "cases": []}
 
         self.load_preset(initial_preset)
@@ -1447,8 +1450,115 @@ class SiemensVerificationSession:
             self.cpu_mode = "RUN_P"
             self.plc.cpu_mode = "RUN"
             self._log_diag("0x4302", "info", 100, f"Compiled & loaded custom program '{self.project_name}' ({len(self.blocks)} block(s)).")
+            self.project_fingerprint = self._compute_current_fingerprint()
             self._execute_single_scan(self.scan_interval_ms)
-            return {"ok": True, "project_name": self.project_name, "blocks_loaded": [b["name"] for b in self.blocks]}
+            return {
+                "ok": True,
+                "project_name": self.project_name,
+                "blocks_loaded": [b["name"] for b in self.blocks],
+                "project_fingerprint": self.project_fingerprint,
+            }
+
+    def _compute_current_fingerprint(self) -> str:
+        blk_map = {b["name"]: b["source"] for b in self.blocks}
+        sym_list = [
+            {"symbol": k, "address": v[0], "data_type": v[1] if len(v) > 1 else "BOOL"}
+            for k, v in self.symbols.items()
+        ]
+        return compute_project_fingerprint(blocks=blk_map, symbols=sym_list or None, hw_cfg=self._hw_cfg_text)
+
+    def load_project_blocks(
+        self,
+        *,
+        name: str,
+        blocks: Dict[str, str],
+        cpu_family: str = "S7-300",
+        symbols: Optional[List[Dict[str, Any]]] = None,
+        hw_cfg: Optional[str] = None,
+        clock_memory_byte: Optional[int] = None,
+        ob35_cycle_ms: int = 100,
+        custom_fat_suite: Optional[List[Dict[str, Any]]] = None,
+        trace_channels: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Loads an arbitrary multi-block agent project with symbols, HW props, and custom FAT scenarios."""
+        if not blocks:
+            return {"ok": False, "error": "At least one block is required."}
+        parsed_blocks: List[Dict[str, str]] = []
+        for raw_name, raw_src in blocks.items():
+            bname = _canon_addr(raw_name)
+            up = str(raw_src).upper()
+            if bname.startswith("DB"):
+                lang = "DB"
+            elif "INITIAL_STEP" in up:
+                lang = "GRAPH"
+            elif "END_IF" in up or "END_FOR" in up or ":=" in up and "NETWORK" not in up:
+                lang = "SCL"
+            else:
+                lang = "AWL"
+            parsed_blocks.append({"name": bname, "language": lang, "source": str(raw_src)})
+
+        parsed_symbols: Dict[str, Tuple[str, str]] = {}
+        for s in (symbols or []):
+            sym = str(s.get("symbol") or "").strip()
+            addr = _canon_addr(str(s.get("address") or ""))
+            dt = str(s.get("data_type") or "BOOL").strip().upper()
+            if sym and addr:
+                parsed_symbols[sym] = (addr, dt)
+
+        # Validate compilation on a scratch VirtualS7PLC first
+        scratch = VirtualS7PLC()
+        scratch.clock_memory_byte = clock_memory_byte
+        scratch.ob35_interval_ms = max(1, int(ob35_cycle_ms))
+        scratch.set_symbols({k: v[0] for k, v in parsed_symbols.items()})
+        for blk in parsed_blocks:
+            res = scratch.load_block(blk["name"], blk["source"], language=blk["language"])
+            if not res.get("ok"):
+                return {"ok": False, "error": f"Failed to load {blk['name']}: {res.get('error')}"}
+
+        with self._lock:
+            self.plc.reset(clear_blocks=True, clear_symbols=True)
+            self.plc.clock_memory_byte = clock_memory_byte
+            self.plc.ob35_interval_ms = max(1, int(ob35_cycle_ms))
+            self.project_id = "custom_project"
+            self.project_name = (name or "Autonomous STEP 7 Project").strip()
+            self.cpu_family = cpu_family or "S7-300"
+            self.plant_type = "generic_io"
+            self.blocks = parsed_blocks
+            self.symbols = parsed_symbols
+            self._hw_cfg_text = hw_cfg
+            self.forces.clear()
+            self.faults = {f["id"]: False for f in self.FAULT_DEFINITIONS}
+            self.network_breakpoints.clear()
+            self.condition_breakpoints.clear()
+            self.last_breakpoint_hit = None
+            self.scan_times_us.clear()
+            self.trace_buffer.clear()
+            self.diagnostic_buffer.clear()
+
+            self.plc.set_symbols({k: v[0] for k, v in self.symbols.items()})
+            for blk in self.blocks:
+                self.plc.load_block(blk["name"], blk["source"], language=blk["language"])
+
+            self._rebuild_analysis_and_networks()
+            self._build_auto_vat_and_trace_from_xref()
+            if trace_channels:
+                self.trace_channels = list(trace_channels)
+            self.fat_suite = list(custom_fat_suite) if custom_fat_suite else self._build_default_custom_fat()
+            self.fat_results = {"executed": False, "passed": False, "cases": []}
+            self._init_plant_state()
+            self.cpu_mode = "RUN_P"
+            self.plc.cpu_mode = "RUN"
+            self.project_fingerprint = self._compute_current_fingerprint()
+            self._log_diag("0x4302", "info", 100, f"Loaded project '{self.project_name}' ({len(self.blocks)} block(s)).")
+            self._execute_single_scan(self.scan_interval_ms)
+            return {
+                "ok": True,
+                "project_name": self.project_name,
+                "blocks_loaded": [b["name"] for b in self.blocks],
+                "project_fingerprint": self.project_fingerprint,
+                "network_count": len(self.networks),
+                "static_audit": self.static_audit,
+            }
 
     @staticmethod
     def _split_multi_block_source(src: str, default_block: str = "OB1", default_lang: Optional[str] = None) -> List[Dict[str, str]]:
@@ -2231,6 +2341,68 @@ class SiemensVerificationSession:
                 for row in self.trace_buffer:
                     w.writerow([row["scan"], row["time_ms"]] + [row["values"].get(c["address"], "") for c in self.trace_channels])
                 return {"ok": True, "csv": buf.getvalue(), "row_count": len(self.trace_buffer)}
+            if act == "set_channels":
+                chs = kwargs.get("channels") or []
+                normalized: List[Dict[str, Any]] = []
+                for idx, ch in enumerate(chs):
+                    if isinstance(ch, str):
+                        addr = _canon_addr(ch)
+                        parsed = parse_s7_address(addr)
+                        dt = (parsed.data_type if parsed else "BOOL").upper()
+                        normalized.append({"address": addr, "label": addr, "type": "digital" if dt == "BOOL" else "analog", "data_type": dt})
+                    elif isinstance(ch, dict) and ch.get("address"):
+                        addr = _canon_addr(str(ch["address"]))
+                        parsed = parse_s7_address(addr)
+                        dt = str(ch.get("data_type") or (parsed.data_type if parsed else "BOOL")).upper()
+                        normalized.append({
+                            "address": addr,
+                            "label": str(ch.get("label") or addr),
+                            "type": str(ch.get("type") or ("digital" if dt == "BOOL" else "analog")),
+                            "data_type": dt,
+                        })
+                self.trace_channels = normalized
+                return {"ok": True, "channels": self.trace_channels}
+            if act == "analyze":
+                ch_stats: Dict[str, Any] = {}
+                for ch in self.trace_channels:
+                    addr = ch["address"]
+                    vals = [row["values"].get(addr) for row in self.trace_buffer if addr in row["values"]]
+                    if not vals:
+                        ch_stats[addr] = {"samples": 0}
+                        continue
+                    if ch.get("type") == "digital" or str(ch.get("data_type", "")).upper() == "BOOL":
+                        bvals = [1 if bool(v) else 0 for v in vals]
+                        rising = sum(1 for a, b in zip(bvals, bvals[1:]) if a == 0 and b == 1)
+                        falling = sum(1 for a, b in zip(bvals, bvals[1:]) if a == 1 and b == 0)
+                        duty = (sum(bvals) / len(bvals)) * 100.0
+                        ch_stats[addr] = {
+                            "type": "digital",
+                            "samples": len(bvals),
+                            "final": bool(bvals[-1]),
+                            "rising_edges": rising,
+                            "falling_edges": falling,
+                            "duty_cycle_pct": round(duty, 2),
+                            "chatter_warning": (rising + falling) > max(6, len(bvals) // 2),
+                        }
+                    else:
+                        fvals = [float(v) for v in vals]
+                        ch_stats[addr] = {
+                            "type": "analog",
+                            "samples": len(fvals),
+                            "min": round(min(fvals), 4),
+                            "max": round(max(fvals), 4),
+                            "mean": round(sum(fvals) / len(fvals), 4),
+                            "first": round(fvals[0], 4),
+                            "final": round(fvals[-1], 4),
+                            "delta": round(fvals[-1] - fvals[0], 4),
+                        }
+                return {
+                    "ok": True,
+                    "sample_count": len(self.trace_buffer),
+                    "trigger": dict(self.trace_trigger),
+                    "channel_stats": ch_stats,
+                    "pid_metrics": self._compute_pid_metrics(),
+                }
             return {"ok": False, "error": f"Unknown trace action '{action}'."}
 
     def _compute_pid_metrics(self) -> Optional[Dict[str, Any]]:
@@ -2364,9 +2536,17 @@ class SiemensVerificationSession:
 
     # ---- Isolated-Clone Automated FAT Runner & Certificate Exporter ----
 
-    def run_fat_suite(self, test_id: Optional[str] = None) -> Dict[str, Any]:
-        """Run one or all FAT cases in fresh isolated clones so manual workbench state stays clean."""
-        cases_to_run = [c for c in self.fat_suite if (not test_id or c["id"] == test_id)]
+    def run_fat_suite(
+        self,
+        test_id: Optional[str] = None,
+        *,
+        custom_scenarios: Optional[List[Dict[str, Any]]] = None,
+        ledger: Optional[FatGateLedger] = None,
+        project_fingerprint_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run one or all FAT cases in fresh isolated clones and issue a SHA-256 FAT Gate Certificate."""
+        active_suite = list(custom_scenarios) if custom_scenarios else list(self.fat_suite)
+        cases_to_run = [c for c in active_suite if (not test_id or c["id"] == test_id)]
         if not cases_to_run:
             return {"ok": False, "error": f"No FAT test cases matched '{test_id}'."}
 
@@ -2386,6 +2566,8 @@ class SiemensVerificationSession:
                     clone.write_tag(step["address"], step["value"], data_type=step.get("data_type"))
                 elif op == "force":
                     clone.set_force(step["address"], step["value"], data_type=step.get("data_type"))
+                elif op == "unforce":
+                    clone.remove_force(step["address"])
                 elif op == "fault":
                     clone.set_fault(step["fault_id"], bool(step.get("active", True)))
                 elif op == "brownout":
@@ -2443,10 +2625,10 @@ class SiemensVerificationSession:
 
             results.append(
                 {
-                    "id": case["id"],
-                    "name": case["name"],
-                    "category": case["category"],
-                    "description": case["description"],
+                    "id": case.get("id", f"FAT-{len(results) + 1}"),
+                    "name": case.get("name", f"Scenario {len(results) + 1}"),
+                    "category": case.get("category", "functional"),
+                    "description": case.get("description", ""),
                     "passed": case_passed,
                     "duration_ms": round((time.perf_counter() - case_t0) * 1000.0, 2),
                     "assertions": assertions,
@@ -2454,20 +2636,45 @@ class SiemensVerificationSession:
             )
 
         passed_count = sum(1 for r in results if r["passed"])
+        failed_count = len(results) - passed_count
         total_nws = max(1, len(agg_coverage))
         covered_nws = sum(1 for v in agg_coverage.values() if v > 0)
+        cov_pct = round((covered_nws / total_nws) * 100.0, 1)
+        fp = project_fingerprint_override or self.project_fingerprint or self._compute_current_fingerprint()
+        self.project_fingerprint = fp
+        blocking_audit = len([f for f in self.static_audit.get("findings", []) if f.get("severity") == "error"])
+        overall_pass = (passed_count == len(results)) and (blocking_audit == 0)
+
+        cert = None
+        if not test_id:
+            active_ledger = ledger or FatGateLedger()
+            cert = active_ledger.issue_certificate(
+                project_name=self.project_name,
+                project_fingerprint=fp,
+                passed=overall_pass,
+                total_scenarios=len(results),
+                passed_scenarios=passed_count,
+                failed_scenarios=failed_count,
+                coverage_pct=cov_pct,
+                blocking_audit_errors=blocking_audit,
+                scenario_results=results,
+            )
+
         summary = {
             "ok": True,
             "executed": True,
             "executed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "project_name": self.project_name,
             "program_sha256": self.program_sha256,
-            "passed": passed_count == len(results) and self.static_audit.get("passed", True),
+            "project_fingerprint": fp,
+            "passed": overall_pass,
             "passed_count": passed_count,
+            "failed_count": failed_count,
             "total_count": len(results),
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "fat_network_coverage_pct": round((covered_nws / total_nws) * 100.0, 1),
+            "fat_network_coverage_pct": cov_pct,
             "cases": results,
+            "fat_gate_certificate": cert,
         }
         with self._lock:
             if not test_id:
@@ -2476,7 +2683,7 @@ class SiemensVerificationSession:
                 existing = {c["id"]: c for c in self.fat_results.get("cases", [])}
                 for r in results:
                     existing[r["id"]] = r
-                merged = [existing[c["id"]] for c in self.fat_suite if c["id"] in existing]
+                merged = [existing[c["id"]] for c in active_suite if c["id"] in existing]
                 self.fat_results = {
                     **summary,
                     "cases": merged,
@@ -2496,9 +2703,20 @@ class SiemensVerificationSession:
         if self.project_id in SIEMENS_PRESETS:
             return SiemensVerificationSession(initial_preset=self.project_id)
         clone = SiemensVerificationSession(initial_preset="conveyor_motor")
-        combined = "\n\n".join(b["source"] for b in self.blocks)
-        sym_json = json.dumps({k: v[0] for k, v in self.symbols.items()})
-        clone.load_custom_program(name=self.project_name, source_code=combined, cpu_family=self.cpu_family, symbols_text=sym_json)
+        blk_map = {b["name"]: b["source"] for b in self.blocks}
+        sym_list = [
+            {"symbol": k, "address": v[0], "data_type": v[1] if len(v) > 1 else "BOOL", "comment": v[2] if len(v) > 2 else ""}
+            for k, v in self.symbols.items()
+        ]
+        clone.load_project_blocks(
+            name=self.project_name,
+            blocks=blk_map,
+            cpu_family=self.cpu_family,
+            symbols=sym_list,
+            hw_cfg=self._hw_cfg_text,
+            clock_memory_byte=self.plc.clock_memory_byte,
+            ob35_cycle_ms=self.plc.ob35_interval_ms,
+        )
         return clone
 
     def export_fat_report(self, fmt: str = "markdown") -> Dict[str, Any]:
@@ -2762,8 +2980,9 @@ def _handle_rpc(session: SiemensVerificationSession, req: Dict[str, Any]) -> Dic
         if res.get("ok"):
             return {**res, "state": session.get_state_snapshot()}
         return res
+    extra = {k: v for k, v in req.items() if k not in ("action", "cmd")}
     if cmd == "control":
-        res = session.control_cpu(str(req.get("action") or ""), **req)
+        res = session.control_cpu(str(req.get("action") or ""), **extra)
         return {**res, "state": session.get_state_snapshot()} if res.get("ok") else res
     if cmd == "step":
         res = session.step(
@@ -2801,15 +3020,17 @@ def _handle_rpc(session: SiemensVerificationSession, req: Dict[str, Any]) -> Dic
             res = session.set_fault(str(req.get("fault_id") or ""), bool(req.get("active", False)))
         return {**res, "state": session.get_state_snapshot()} if res.get("ok") else res
     if cmd == "breakpoints":
-        res = session.manage_breakpoints(str(req.get("action") or ""), **req)
+        res = session.manage_breakpoints(str(req.get("action") or ""), **extra)
         return {**res, "state": session.get_state_snapshot()} if res.get("ok") else res
     if cmd == "trace":
-        res = session.manage_trace(str(req.get("action") or ""), **req)
+        res = session.manage_trace(str(req.get("action") or ""), **extra)
         if req.get("action") == "export_csv":
             return res
         return {**res, "state": session.get_state_snapshot()} if res.get("ok") else res
     if cmd == "vat":
-        res = session.manage_vat(str(req.get("action") or ""), **req)
+        if "tab" not in extra and "table" in extra:
+            extra["tab"] = extra["table"]
+        res = session.manage_vat(str(req.get("action") or ""), **extra)
         return {**res, "state": session.get_state_snapshot()} if res.get("ok") else res
     if cmd == "fat_run":
         res = session.run_fat_suite(test_id=req.get("test_id"))

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simatic-s7-classic-mcp"
-version = "2.0.0"
-description = "Production-grade Siemens SIMATIC STEP 7 Classic (V5.x) MCP Server for VS Code, Google Antigravity, OpenAI Codex, and Claude Code"
+version = "3.1.0"
+description = "Pure Python, ultra-low-token autonomous Siemens SIMATIC STEP 7 Classic (V5.x) MCP Server (static 4-tool Progressive Gateway + 40 orthogonal tools) for VS Code, Google Antigravity, OpenAI Codex, and Claude Code"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

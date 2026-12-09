@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from .contracts import AccessMode, resolve_access_mode
 from .hw_config import S7_HARDWARE_CATALOG
+from .token_optimizer import encode_toon_table, minify_json
 
 
 def _probe_step7_binaries() -> Dict[str, Any]:
@@ -176,6 +177,8 @@ def generate_client_config(
     python_executable: Optional[str] = None,
     mode: str = "read-write",
     writes_enabled: bool = False,
+    surface: str = "gateway",
+    enable_code_mode: bool = False,
 ) -> Dict[str, Any]:
     """Generate ready-to-paste MCP client configuration for VS Code, Antigravity, Codex, or Claude Code."""
     target = client.strip().lower()
@@ -184,18 +187,24 @@ def generate_client_config(
 
     script = str(Path(server_script).resolve() if server_script else (Path(__file__).resolve().parent.parent / "simatic_s7_mcp_server.py").resolve())
     py_exe = python_executable or sys.executable or "python"
+    surf = (surface or "gateway").strip().lower()
     env_map: Dict[str, str] = {
         "S7_ACCESS_MODE": mode,
         "S7_WRITES_ENABLED": "true" if writes_enabled else "false",
+        "S7_MCP_SURFACE": surf,
     }
-    args = [script, "--mode", mode]
+    args = [script, "--mode", mode, "--surface", surf]
+    if enable_code_mode:
+        env_map["S7_MCP_CODE_MODE"] = "true"
+        args.append("--enable-code-mode")
 
     if target == "all":
         return {
             "ok": True,
             "client": "all",
+            "surface": surf,
             "configs": {
-                c: generate_client_config(c, Path(script), py_exe, mode, writes_enabled)
+                c: generate_client_config(c, Path(script), py_exe, mode, writes_enabled, surf, enable_code_mode)
                 for c in ("vscode", "antigravity", "codex", "claude")
             },
         }
@@ -240,16 +249,23 @@ def generate_client_config(
         }
 
     if target == "codex":
+        arg_items = [f'"{script.replace(chr(92), "/")}"', '"--mode"', f'"{mode}"', '"--surface"', f'"{surf}"']
+        if enable_code_mode:
+            arg_items.append('"--enable-code-mode"')
         toml_lines = [
             "[mcp_servers.simatic-s7-classic]",
             f'command = "{py_exe.replace(chr(92), "/")}"',
-            f'args = ["{script.replace(chr(92), "/")}", "--mode", "{mode}"]',
+            f'args = [{", ".join(arg_items)}]',
             "",
             "[mcp_servers.simatic-s7-classic.env]",
             f'S7_ACCESS_MODE = "{mode}"',
             f'S7_WRITES_ENABLED = "{"true" if writes_enabled else "false"}"',
+            f'S7_MCP_SURFACE = "{surf}"',
         ]
-        cli_cmd = f'codex mcp add simatic-s7-classic -- "{py_exe}" "{script}" --mode {mode}'
+        if enable_code_mode:
+            toml_lines.append('S7_MCP_CODE_MODE = "true"')
+        cm_flag = " --enable-code-mode" if enable_code_mode else ""
+        cli_cmd = f'codex mcp add simatic-s7-classic -- "{py_exe}" "{script}" --mode {mode} --surface {surf}{cm_flag}'
         return {
             "ok": True,
             "client": "codex",
@@ -269,10 +285,13 @@ def generate_client_config(
             }
         }
     }
+    cm_env = " -e S7_MCP_CODE_MODE=true" if enable_code_mode else ""
+    cm_flag = " --enable-code-mode" if enable_code_mode else ""
     cli_cmd = (
         f'claude mcp add --transport stdio simatic-s7-classic '
         f'-e S7_ACCESS_MODE={mode} -e S7_WRITES_ENABLED={"true" if writes_enabled else "false"} '
-        f'-- "{py_exe}" "{script}" --mode {mode}'
+        f'-e S7_MCP_SURFACE={surf}{cm_env} '
+        f'-- "{py_exe}" "{script}" --mode {mode} --surface {surf}{cm_flag}'
     )
     return {
         "ok": True,
@@ -290,23 +309,26 @@ def generate_client_config(
 # ---------------------------------------------------------------------------
 
 def build_catalog_resource_text() -> str:
-    """Compact JSON catalog of authentic Siemens S7-300/400 MLFB modules."""
-    summary = [
+    """Compact TOON-encoded catalog of authentic Siemens S7-300/400/ET200M MLFB modules."""
+    rows = [
         {
             "mlfb": m.mlfb,
             "name": m.short_name,
-            "family": m.family,
-            "category": m.category,
-            "description": m.description,
-            "input_bytes": m.input_bytes,
-            "output_bytes": m.output_bytes,
-            "backplane_ma": m.backplane_ma,
-            "supply_ma": m.supply_ma,
-            "slot_width": m.slot_width,
+            "fam": m.family,
+            "cat": m.category,
+            "ib": m.input_bytes,
+            "ob": m.output_bytes,
+            "ma": m.backplane_ma,
+            "sup": m.supply_ma,
+            "w": m.slot_width,
         }
         for m in S7_HARDWARE_CATALOG
     ]
-    return json.dumps({"module_count": len(summary), "modules": summary}, indent=2)
+    return minify_json({
+        "module_count": len(rows),
+        "format": "toon",
+        "modules_toon": encode_toon_table("modules", rows, ["mlfb", "name", "fam", "cat", "ib", "ob", "ma", "sup", "w"]),
+    })
 
 
 def build_iec_reference_resource_text() -> str:

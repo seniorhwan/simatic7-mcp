@@ -419,7 +419,7 @@ class TestPersistentComWorkerAndCli(unittest.TestCase):
         cat_res = json.loads(SERVER.resource_s7_catalog())
         self.assertGreater(cat_res["module_count"], 30)
         self.assertIn("BLKLANG", SERVER.resource_s7_iec_reference())
-        self.assertIn("MyPlant", SERVER.s7_new_project_wizard("MyPlant"))
+        self.assertIn("MyPlant", SERVER.s7_autonomous_project_pipeline("MyPlant"))
 
 
 class TestEndToEndSimaticManagerWorkflow(unittest.TestCase):
@@ -687,12 +687,15 @@ class TestAuditRemediationsAndAnnotations(unittest.TestCase):
 
     def test_iec_reference_and_prompts_use_valid_tool_names(self):
         ref_txt = SERVER.resource_s7_iec_reference()
-        prompt_txt = SERVER.s7_convert_and_verify_lad("FC1")
-        wizard_txt = SERVER.s7_new_project_wizard("Line1")
-        self.assertIn("s7_convert_to_ladder", ref_txt)
+        pipe_txt = SERVER.s7_autonomous_project_pipeline("Line1")
+        comm_txt = SERVER.s7_safe_commissioning_checklist("192.168.0.10")
+        triage_txt = SERVER.s7_fault_triage_playbook("192.168.0.10")
+        fat_txt = SERVER.s7_fat_verification_loop("Line1")
         self.assertNotIn("s7_convert_to_lad`", ref_txt)
-        self.assertIn("s7_convert_to_ladder", prompt_txt)
-        self.assertIn("s7_com_import_symbols", wizard_txt)
+        self.assertIn("s7_project_scaffold", pipe_txt)
+        self.assertIn("s7_plc_deploy_program", comm_txt)
+        self.assertIn("s7_plc_diagnose_faults", triage_txt)
+        self.assertIn("s7_verify_run_fat", fat_txt)
 
     def test_native_bridge_fallback_required_delegates_to_ps32(self):
         calls = []
@@ -710,15 +713,16 @@ class TestAuditRemediationsAndAnnotations(unittest.TestCase):
         self.assertEqual(calls, ["import_station_cfg"])
 
     def test_every_registered_mcp_tool_has_annotations(self):
-        if hasattr(SERVER.mcp, "_tool_manager"):
-            tools = SERVER.mcp._tool_manager.list_tools()
-            self.assertGreaterEqual(len(tools), 54)
-            missing = [t.name for t in tools if t.annotations is None]
-        else:
-            tools_map = getattr(SERVER.mcp, "_tools", {})
-            self.assertGreaterEqual(len(tools_map), 54)
-            missing = [name for name, meta in tools_map.items() if meta.get("annotations") is None]
-        self.assertEqual(missing, [], f"Tools missing MCP ToolAnnotations: {missing}")
+        for server_obj, expected_count in ((SERVER.mcp, 4), (SERVER.DIRECT_MCP, 43)):
+            if hasattr(server_obj, "_tool_manager"):
+                tools = server_obj._tool_manager.list_tools()
+                self.assertEqual(len(tools), expected_count)
+                missing = [t.name for t in tools if t.annotations is None]
+            else:
+                tools_map = getattr(server_obj, "_tools", {})
+                self.assertEqual(len(tools_map), expected_count)
+                missing = [name for name, meta in tools_map.items() if meta.get("annotations") is None]
+            self.assertEqual(missing, [], f"Tools missing MCP ToolAnnotations: {missing}")
 
 
 class TestS7300EndToEndSimulationCases(unittest.TestCase):

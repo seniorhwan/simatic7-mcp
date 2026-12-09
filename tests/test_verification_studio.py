@@ -196,6 +196,64 @@ END_ORGANIZATION_BLOCK
         self.assertTrue(fault_res["success"])
         self.assertTrue(fault_res["leds"]["BF"])
 
+    def test_handle_rpc_all_commands_without_kwarg_collisions(self):
+        from simatic_s7_mcp.verification_studio import _handle_rpc
+
+        session = SiemensVerificationSession("conveyor_motor")
+        # control (STOP / RUN_P / set_disturbance)
+        r_stop = _handle_rpc(session, {"cmd": "control", "action": "stop"})
+        self.assertTrue(r_stop["ok"])
+        self.assertEqual(r_stop["state"]["cpu"]["mode"], "STOP")
+        r_run = _handle_rpc(session, {"cmd": "control", "action": "run_p"})
+        self.assertTrue(r_run["ok"])
+        self.assertEqual(r_run["state"]["cpu"]["mode"], "RUN_P")
+
+        # vat (add_tag + set_format)
+        r_add = _handle_rpc(
+            session,
+            {
+                "cmd": "vat",
+                "action": "add_tag",
+                "tab": "Safety & E-Stop",
+                "address": "MW40",
+                "symbol": "TEST_MW40",
+                "data_type": "INT",
+            },
+        )
+        self.assertTrue(r_add["ok"])
+        r_fmt = _handle_rpc(
+            session,
+            {"cmd": "vat", "action": "set_format", "tab": "Safety & E-Stop", "address": "MW40", "format": "HEX"},
+        )
+        self.assertTrue(r_fmt["ok"])
+
+        # breakpoints (toggle_network + add_condition + remove)
+        r_nw = _handle_rpc(session, {"cmd": "breakpoints", "action": "toggle_network", "network_id": "OB1:NW1"})
+        self.assertTrue(r_nw["ok"])
+        self.assertIn("OB1:NW1", r_nw["state"]["breakpoints"]["networks"])
+        r_bp = _handle_rpc(
+            session,
+            {"cmd": "breakpoints", "action": "add_condition", "address": "Q0.0", "operator": "==", "value": True},
+        )
+        self.assertTrue(r_bp["ok"])
+        bpid = r_bp["state"]["breakpoints"]["conditions"][0]["id"]
+        r_rm = _handle_rpc(session, {"cmd": "breakpoints", "action": "remove", "id": bpid})
+        self.assertTrue(r_rm["ok"])
+        self.assertEqual(r_rm["state"]["breakpoints"]["conditions"], [])
+
+        # trace (arm + export_csv + clear)
+        r_arm = _handle_rpc(
+            session,
+            {"cmd": "trace", "action": "arm", "mode": "rising", "channel": "Q0.0", "threshold": 0.5},
+        )
+        self.assertTrue(r_arm["ok"])
+        r_csv = _handle_rpc(session, {"cmd": "trace", "action": "export_csv"})
+        self.assertTrue(r_csv["ok"])
+        self.assertIn("scan,time_ms", r_csv["csv"])
+        r_clr = _handle_rpc(session, {"cmd": "trace", "action": "clear"})
+        self.assertTrue(r_clr["ok"])
+        self.assertEqual(r_clr["state"]["trace"]["total_samples"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

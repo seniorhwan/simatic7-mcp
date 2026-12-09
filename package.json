@@ -1,24 +1,13 @@
 {
   "name": "simatic-s7-mcp-server",
-  "version": "2.0.0",
+  "version": "3.1.0",
   "private": true,
-  "description": "SIMATIC STEP 7 Classic MCP Server & Workbench Preview Host",
+  "description": "Pure Python Autonomous Siemens SIMATIC STEP 7 Classic MCP Server (Headless)",
   "scripts": {
     "dev": "node dev_server.mjs",
     "start": "node dev_server.mjs",
-    "build": "vite build && node -c dev_server.mjs",
-    "lint": "tsc --noEmit && node -c dev_server.mjs"
+    "build": "node -c dev_server.mjs && python3 -m py_compile simatic_s7_mcp_server.py lad_converter.py",
+    "lint": "node -c dev_server.mjs"
   },
-  "dependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "lucide-react": "^1.82.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.0"
-  }
+  "dependencies": {}
 }

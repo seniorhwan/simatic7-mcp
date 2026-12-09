@@ -112,13 +112,25 @@ from simatic_s7_mcp import (
     build_prompt_plcsim_automated_test,
     build_prompt_safe_commissioning,
     compile_scl_via_cli,
+    CpuProperties,
+    DeployTransactionManager,
+    FatGateLedger,
+    MANDATORY_ERROR_AND_STARTUP_OBS,
+    SZL_EVENT_CATALOG,
+    build_and_check_project,
     compute_content_hash,
+    compute_project_fingerprint,
     convert_awl_to_pure_fbd,
+    decode_db_bytes_by_schema,
+    decode_szl_diagnostic_buffer,
     extract_mc7_blocks_from_step7_project,
     generate_client_config,
     generate_data_block_source,
+    generate_handover_package,
+    generate_mandatory_ob_skeleton,
     generate_udt_source,
     make_tool_annotations,
+    migrate_db_actual_values,
     parse_block_identifier,
     parse_mc7_block,
     parse_station_cfg,
@@ -129,6 +141,26 @@ from simatic_s7_mcp import (
     validate_and_generate_graph_sfc,
     validate_fbd_source,
     validate_scl_source,
+    ArtifactStore,
+    COMPACT_TOOL_DESCRIPTIONS,
+    DEFAULT_CODE_MODE_ENABLED,
+    DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_RESPONSE_FORMAT,
+    DEFAULT_TOOL_SURFACE,
+    ROLE_PROFILES,
+    ToolCatalogRegistry,
+    encode_toon_table,
+    estimate_tokens,
+    execute_code_mode,
+    execute_pipeline,
+    govern_response,
+    measure_surface_tokens,
+    minify_json,
+    OTSafetyGate,
+    PlantSafetyPolicy,
+    create_default_plant_policy,
+    evaluate_safe_state_interlocks,
+    run_shadow_replay,
 )
 
 # Ensure standard I/O encoding is UTF-8 for MCP stdio transport
@@ -239,6 +271,31 @@ except ImportError:
 
 WORKSPACE_DIR = Path.home() / "Documents" / "Codex-Simatic7"
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+ARTIFACT_STORE = ArtifactStore(WORKSPACE_DIR / ".s7_artifacts")
+
+ACTIVE_TOOL_SURFACE: str = DEFAULT_TOOL_SURFACE
+ACTIVE_CODE_MODE: bool = DEFAULT_CODE_MODE_ENABLED
+ACTIVE_RESPONSE_FORMAT: str = DEFAULT_RESPONSE_FORMAT
+ACTIVE_MAX_RESPONSE_BYTES: int = DEFAULT_MAX_RESPONSE_BYTES
+
+
+def _mcp_json(
+    payload: Any,
+    *,
+    tool_name: str = "tool",
+    max_bytes: Optional[int] = None,
+    format_mode: Optional[str] = None,
+    fields: Optional[List[str]] = None,
+) -> str:
+    """Serialize any MCP tool payload through the compact JSON/TOON + 4KB artifact governor."""
+    return govern_response(
+        payload,
+        format_mode=format_mode or ACTIVE_RESPONSE_FORMAT,
+        fields=fields,
+        max_bytes=ACTIVE_MAX_RESPONSE_BYTES if max_bytes is None else max_bytes,
+        artifact_store=ARTIFACT_STORE,
+        tool_name=tool_name,
+    )
 
 S7_MANAGER_WINDOW_TITLE_REGEX = r".*SIMATIC Manager.*"
 S7_EDITOR_WINDOW_TITLE_REGEX = r".*(LAD/FBD/STL|LAD/STL/FBD|KOP/FUP/AWL|LAD, FBD, STL).*"
@@ -6261,7 +6318,7 @@ class SimaticManagerController:
             "gui_created": gui_created,
             "status": "PROJECT_READY",
         }
-        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_file.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
 
         station_file = proj_dir / "station.json"
         station_data = {
@@ -6277,7 +6334,7 @@ class SimaticManagerController:
             "max_timers": profile.max_timer_num,
             "max_counters": profile.max_counter_num,
         }
-        station_file.write_text(json.dumps(station_data, indent=2), encoding="utf-8")
+        station_file.write_text(json.dumps(station_data, separators=(",", ":")), encoding="utf-8")
 
         # Initial OB1 template
         initial_ob1_path = blocks_dir / "OB1.awl"
@@ -7013,6 +7070,9 @@ controller = SimaticManagerController()
 # Production-grade safety posture, audit trail, HW stations registry & deterministic Virtual S7 PLC
 ACTIVE_ACCESS_MODE: AccessMode = resolve_access_mode()
 AUDIT_LOGGER: AuditLogger = AuditLogger(WORKSPACE_DIR / "audit.jsonl")
+FAT_GATE_LEDGER: FatGateLedger = FatGateLedger(WORKSPACE_DIR / "fat_gates")
+DEPLOY_TX_MANAGER: DeployTransactionManager = DeployTransactionManager(WORKSPACE_DIR / "Transactions")
+SAFETY_GATE: OTSafetyGate = OTSafetyGate(WORKSPACE_DIR)
 HW_STATIONS: Dict[str, StationHardwareConfig] = {}
 VIRTUAL_PLC: VirtualS7PLC = VirtualS7PLC()
 
@@ -7047,8 +7107,7 @@ def _check_access_mode(tool_name: str, required: AccessMode = AccessMode.READ_WR
                 "access_mode": ACTIVE_ACCESS_MODE.value,
                 "required_mode": required.value,
                 "error": msg,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     return None
 
@@ -7087,8 +7146,7 @@ def _check_optimistic_hash(
                     f"Target '{target}' changed since last read. Re-read the block and retry with "
                     f"expected_content_hash='{actual_hash}'."
                 ),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     return None
 
@@ -7127,7 +7185,7 @@ def serialized_gui(function):
                         payload["status"] = "REJECTED_BEFORE_WRITE"
                 else:
                     payload["success"] = False
-                return json.dumps(payload, indent=2)
+                return json.dumps(payload, separators=(",", ":"))
             finally:
                 if function.__name__ == "s7_write_program":
                     GUI_ACTIVE_WRITE.clear()
@@ -7138,7 +7196,6 @@ def serialized_gui(function):
     return wrapper
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Get SIMATIC Manager Status"))
 @serialized_gui
 def s7_get_status() -> str:
     """
@@ -7161,12 +7218,10 @@ def s7_get_status() -> str:
             "supported_plc_families": sorted(S7_PLC_PROFILES),
             "workspace_dir": str(WORKSPACE_DIR),
             "recent_artifacts": recent_files,
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="List Supported PLC Families"))
 def s7_list_supported_plc_types() -> str:
     """
     Lists supported Siemens S7 PLC families (S7-300, S7-400, WinAC), limits, aliases, and addressing conventions.
@@ -7195,12 +7250,10 @@ def s7_list_supported_plc_types() -> str:
                 "Family profiles enforce conservative Siemens STEP 7 Classic memory envelopes. "
                 "SIMATIC Manager block consistency check and compile remain authoritative for specific CPU configurations."
             ),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Create STEP 7 Project"))
 @serialized_gui
 def s7_create_project(
     project_name: str,
@@ -7247,15 +7300,14 @@ def s7_create_project(
             "s7p_path": meta.get("s7p_path"),
             "message": message,
             "details": meta,
-        }, indent=2)
+        }, separators=(",", ":"))
     return json.dumps({
         "success": False,
         "error": message,
         "plc_type": plc_type,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Open STEP 7 Project"))
 @serialized_gui
 def s7_open_project(
     project_path_or_name: str,
@@ -7274,10 +7326,9 @@ def s7_open_project(
         "success": ok,
         "message": message,
         "project": meta,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Open Block in Editor"))
 @serialized_gui
 def s7_open_block(
     block_name: str = "OB1",
@@ -7295,10 +7346,9 @@ def s7_open_block(
         "success": ok,
         "message": message,
         "details": meta,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate AWL/STL Program"))
 def s7_validate_program(
     networks: List[Dict[str, Any]],
     symbols: Optional[Any] = None,
@@ -7347,12 +7397,10 @@ def s7_validate_program(
                 }
                 for net in report.normalized_networks
             ],
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write & Verify S7 Program"))
 @serialized_gui
 def s7_write_program(
     networks: List[Dict[str, Any]],
@@ -7394,14 +7442,14 @@ def s7_write_program(
 
     if not isinstance(delivery_mode, str) or delivery_mode.lower() != "awl_source":
         err_msg = "Only delivery_mode='awl_source' is supported for reliable S7 writes."
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": err_msg}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": err_msg}, separators=(",", ":"))
     if run_compile_and_check is not True:
         err_msg = "run_compile_and_check must be True for safe verification."
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": err_msg}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": err_msg}, separators=(",", ":"))
 
     profile, profile_error = resolve_s7_plc_profile(plc_type)
     if profile_error or profile is None:
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": profile_error}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "error": profile_error}, separators=(",", ":"))
 
     if expected_content_hash:
         prior = json.loads(s7_read_program(block_name=block_name))
@@ -7414,8 +7462,7 @@ def s7_write_program(
                     "expected_content_hash": expected_content_hash,
                     "actual_content_hash": prior["content_hash"],
                     "error": f"Block '{block_name}' changed since last read.",
-                },
-                indent=2,
+                }, separators=(",", ":"),
             )
 
     symbols_to_use = symbols if symbols is not None else (symbol_table if symbol_table is not None else device_comments)
@@ -7435,8 +7482,7 @@ def s7_write_program(
                 "message": "Program rejected before modifying block due to validation errors.",
                 "errors": report.errors,
                 "warnings": report.warnings,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     # Parse block type and number
@@ -7465,8 +7511,7 @@ def s7_write_program(
                 "status": "CANDIDATE_FORMAT_FAILED",
                 "error": candidate_parsed.get("error"),
                 "awl_source_path": str(after_awl_path),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     # Generate symbol table artifact if symbols provided
@@ -7505,8 +7550,7 @@ def s7_write_program(
                 "awl_source_path": str(after_awl_path),
                 "symbol_table_path": str(symbol_sdf_path) if symbol_sdf_path else None,
                 "symbol_asc_path": str(symbol_asc_path) if symbol_asc_path else None,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     # Verify editor is open and focused; auto-open if not already active
@@ -7531,8 +7575,7 @@ def s7_write_program(
                 "awl_source_path": str(after_awl_path),
                 "symbol_table_path": str(symbol_sdf_path) if symbol_sdf_path else None,
                 "symbol_asc_path": str(symbol_asc_path) if symbol_asc_path else None,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     # 4. Safe backup of existing block before modification
@@ -7544,8 +7587,7 @@ def s7_write_program(
                 "status": "BACKUP_FAILED",
                 "error": backup_msg,
                 "awl_source_path": str(after_awl_path),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     backup_parsed = parse_s7_awl_source(before_awl_path)
@@ -7555,8 +7597,7 @@ def s7_write_program(
                 "status": "BACKUP_FAILED",
                 "error": backup_parsed.get("error", "Backup AWL contains no parseable instructions."),
                 "backup_awl": str(before_awl_path),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     def restore_backup() -> Dict[str, Any]:
@@ -7583,13 +7624,13 @@ def s7_write_program(
                 "status": "IMPORT_NOT_STARTED",
                 "error": import_msg,
                 "backup_awl": str(before_awl_path),
-            }, indent=2)
+            }, separators=(",", ":"))
         return json.dumps({
             "status": "WRITE_FAILED",
             "error": import_msg,
             "backup_awl": str(before_awl_path),
             "rollback": restore_backup(),
-        }, indent=2)
+        }, separators=(",", ":"))
 
     # 6. Compile & Check
     compile_ok, compile_msgs = controller.compile_check_block(block_name=block_name)
@@ -7599,7 +7640,7 @@ def s7_write_program(
             "error": compile_msgs,
             "backup_awl": str(before_awl_path),
             "rollback": restore_backup(),
-        }, indent=2)
+        }, separators=(",", ":"))
 
     # 7. Readback Verification
     verify_awl_path = new_s7_artifact_path(f"{block_name.lower()}-verify")
@@ -7610,7 +7651,7 @@ def s7_write_program(
             "error": verify_msg,
             "backup_awl": str(before_awl_path),
             "rollback": restore_backup(),
-        }, indent=2)
+        }, separators=(",", ":"))
 
     verified_summary = parse_s7_awl_source(verify_awl_path)
     expected_instructions = s7_instruction_signature(candidate_parsed.get("networks", []))
@@ -7624,7 +7665,7 @@ def s7_write_program(
             "actual_count": len(actual_instructions),
             "backup_awl": str(before_awl_path),
             "rollback": restore_backup(),
-        }, indent=2)
+        }, separators=(",", ":"))
 
     return json.dumps(
         {
@@ -7642,12 +7683,10 @@ def s7_write_program(
                 "verify_awl": str(verify_awl_path),
                 "symbol_table": str(symbol_sdf_path) if symbol_sdf_path else None,
             },
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read S7 Program Block"))
 @serialized_gui
 def s7_read_program(block_name: str = "OB1") -> str:
     """
@@ -7666,7 +7705,7 @@ def s7_read_program(block_name: str = "OB1") -> str:
                     parsed["success"] = True
                     parsed["mode"] = "gui"
                     parsed["content_hash"] = compute_content_hash("awl", export_path.read_text(encoding="utf-8", errors="ignore"))
-                    return json.dumps(parsed, indent=2)
+                    return json.dumps(parsed, separators=(",", ":"))
 
     # If GUI export was not possible, attempt direct COM export before offline files
     if controller.com_bridge.is_available():
@@ -7682,7 +7721,7 @@ def s7_read_program(block_name: str = "OB1") -> str:
                 parsed["success"] = True
                 parsed["mode"] = "com"
                 parsed["content_hash"] = compute_content_hash("awl", com_export_path.read_text(encoding="utf-8", errors="ignore"))
-                return json.dumps(parsed, indent=2)
+                return json.dumps(parsed, separators=(",", ":"))
 
     blk_clean = block_name.strip().upper()
     proj = controller.project_name
@@ -7705,11 +7744,11 @@ def s7_read_program(block_name: str = "OB1") -> str:
     if blk_file and blk_file.is_file():
         parsed = parse_s7_awl_source(blk_file)
         if parsed.get("error"):
-            return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+            return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
         parsed["success"] = True
         parsed["mode"] = "offline"
         parsed["content_hash"] = compute_content_hash("awl", blk_file.read_text(encoding="utf-8", errors="ignore"))
-        return json.dumps(parsed, indent=2)
+        return json.dumps(parsed, separators=(",", ":"))
 
     err = (
         f"Target block '{block_name}' is not open in the LAD/FBD/STL Editor, "
@@ -7718,10 +7757,9 @@ def s7_read_program(block_name: str = "OB1") -> str:
     return json.dumps({
         "success": False,
         "error": err,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Compile & Check Block"))
 @serialized_gui
 def s7_compile_and_check(block_name: str = "OB1") -> str:
     """
@@ -7729,24 +7767,23 @@ def s7_compile_and_check(block_name: str = "OB1") -> str:
     """
     ok, title = controller.connect()
     if not ok:
-        return json.dumps({"success": False, "error": title}, indent=2)
+        return json.dumps({"success": False, "error": title}, separators=(",", ":"))
     is_active, active_msg = controller.is_block_editor_active(block_name)
     if not is_active:
         controller.open_block(block_name)
         time.sleep(1.0)
         is_active, active_msg = controller.is_block_editor_active(block_name)
     if not is_active:
-        return json.dumps({"success": False, "error": active_msg}, indent=2)
+        return json.dumps({"success": False, "error": active_msg}, separators=(",", ":"))
 
     compile_ok, messages = controller.compile_check_block(block_name=block_name)
     return json.dumps({
         "success": compile_ok,
         "block_name": block_name,
         "messages": messages,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write Symbol Table Artifacts"))
 def s7_write_symbol_table(
     symbols: Any,
     import_via_gui: bool = False,
@@ -7766,16 +7803,16 @@ def s7_write_symbol_table(
     if denied:
         return denied
     if not isinstance(import_via_gui, bool):
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": ["import_via_gui must be a boolean."]}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": ["import_via_gui must be a boolean."]}, separators=(",", ":"))
     if not symbols:
         return json.dumps({
             "status": "REJECTED_BEFORE_WRITE",
             "errors": ["symbols must be a non-empty object or list."],
-        }, indent=2)
+        }, separators=(",", ":"))
 
     errors, symbol_entries = _validate_symbol_map(symbols)
     if errors:
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": errors}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": errors}, separators=(",", ":"))
 
     sdf_content = generate_s7_symbol_sdf(symbol_entries)
     sdf_path = save_s7_artifact(sdf_content, new_s7_artifact_path("symbols", suffix=".sdf"))
@@ -7808,12 +7845,10 @@ def s7_write_symbol_table(
             "symbol_csv_path": str(csv_path),
             "gui_import": gui_import_result,
             "note": "Saved standard Siemens ASC, SDF and CSV symbol table artifacts in Codex-Simatic7 workspace.",
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read Symbol Table File"))
 def s7_read_symbol_table(symbol_table_path: str) -> str:
     """
     Reads and validates a previously exported Siemens STEP 7 Symbol Table (.SDF, .SEQ, or .CSV).
@@ -7822,15 +7857,14 @@ def s7_read_symbol_table(symbol_table_path: str) -> str:
         symbol_table_path: Path to the .sdf, .seq, or .csv symbol file.
     """
     if not isinstance(symbol_table_path, str) or not symbol_table_path.strip():
-        return json.dumps({"success": False, "error": "symbol_table_path must be a non-empty string path."}, indent=2)
+        return json.dumps({"success": False, "error": "symbol_table_path must be a non-empty string path."}, separators=(",", ":"))
 
     path = Path(symbol_table_path).expanduser()
     parsed = parse_s7_symbol_table(path)
     parsed["success"] = "error" not in parsed
-    return json.dumps(parsed, indent=2)
+    return json.dumps(parsed, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write Device Comments"))
 def s7_write_device_comments(
     device_comments: Dict[str, Any],
     plc_type: str = "S7-300",
@@ -7853,20 +7887,20 @@ def s7_write_device_comments(
     if denied:
         return denied
     if not isinstance(import_via_gui, bool):
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": ["import_via_gui must be a boolean."]}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": ["import_via_gui must be a boolean."]}, separators=(",", ":"))
     if not device_comments or not isinstance(device_comments, (dict, list)):
         return json.dumps({
             "status": "REJECTED_BEFORE_WRITE",
             "errors": ["device_comments must be a non-empty dictionary or list."],
-        }, indent=2)
+        }, separators=(",", ":"))
 
     profile, profile_error = resolve_s7_plc_profile(plc_type)
     if profile_error or profile is None:
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": [profile_error]}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": [profile_error]}, separators=(",", ":"))
 
     errors, symbol_entries = _validate_symbol_map(device_comments)
     if errors:
-        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": errors}, indent=2)
+        return json.dumps({"status": "REJECTED_BEFORE_WRITE", "errors": errors}, separators=(",", ":"))
 
     sdf_content = generate_s7_symbol_sdf(symbol_entries)
     sdf_path = save_s7_artifact(sdf_content, new_s7_artifact_path("symbols", suffix=".sdf"))
@@ -7911,12 +7945,10 @@ def s7_write_device_comments(
                 for e in symbol_entries
             ],
             "note": "Saved standard Siemens SDF, CSV and ASC symbol table artifacts in Codex-Simatic7 workspace.",
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read Device Comments"))
 def s7_read_device_comments(comment_file_path: Optional[str] = None) -> str:
     """
     Reads and parses a SIMATIC STEP 7 Device Comment / Symbol Table file (.SDF, .SEQ, or .CSV).
@@ -7939,11 +7971,11 @@ def s7_read_device_comments(comment_file_path: Optional[str] = None) -> str:
         err_msg = (
             "No symbol/comment table file found. Specify comment_file_path or create one first with s7_write_device_comments."
         )
-        return json.dumps({"success": False, "error": err_msg}, indent=2)
+        return json.dumps({"success": False, "error": err_msg}, separators=(",", ":"))
 
     parsed = parse_s7_symbol_table(target_path)
     if parsed.get("error"):
-        return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+        return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
 
     device_comments = {
         entry["address"]: entry["comment"] for entry in parsed.get("symbols", []) if entry.get("comment")
@@ -7960,12 +7992,10 @@ def s7_read_device_comments(comment_file_path: Optional[str] = None) -> str:
             "symbol_to_address": symbol_to_addr,
             "address_to_symbol": addr_to_symbol,
             "symbols": parsed.get("symbols", []),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Search Symbols & Comments"))
 def s7_search_symbols_and_comments(
     query: str,
     filter_type: str = "ALL",
@@ -7983,7 +8013,7 @@ def s7_search_symbols_and_comments(
         max_results: Maximum results to return (default: 50).
     """
     if not isinstance(query, str) or not query.strip():
-        return json.dumps({"success": False, "error": "query must be a non-empty string."}, indent=2)
+        return json.dumps({"success": False, "error": "query must be a non-empty string."}, separators=(",", ":"))
 
     target_path = Path(comment_file_path).expanduser().resolve() if comment_file_path else None
     if not target_path or not target_path.is_file():
@@ -7993,11 +8023,11 @@ def s7_search_symbols_and_comments(
         return json.dumps({
             "success": False,
             "error": "No symbol/comment table available to search. Use s7_write_device_comments to create one.",
-        }, indent=2)
+        }, separators=(",", ":"))
 
     parsed = parse_s7_symbol_table(target_path)
     if parsed.get("error"):
-        return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+        return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
 
     entries = [
         S7SymbolEntry(
@@ -8012,10 +8042,9 @@ def s7_search_symbols_and_comments(
     res = search_symbols_and_comments_entries(entries, query=query, filter_type=filter_type, max_results=max_results)
     res["success"] = True
     res["source_file"] = str(target_path)
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Annotate AWL Code"))
 def s7_annotate_awl_code(
     source_code: Optional[str] = None,
     networks: Optional[List[Dict[str, Any]]] = None,
@@ -8044,7 +8073,7 @@ def s7_annotate_awl_code(
         plc_type: Target PLC family ('S7-300', 'S7-400', 'WinAC').
     """
     if source_code is None and networks is None:
-        return json.dumps({"success": False, "error": "Either source_code or networks must be provided."}, indent=2)
+        return json.dumps({"success": False, "error": "Either source_code or networks must be provided."}, separators=(",", ":"))
 
     symbols_to_use = symbols
     if not symbols_to_use and comment_file_path:
@@ -8067,7 +8096,7 @@ def s7_annotate_awl_code(
         else:
             report = validate_and_analyze_program(networks, symbols_input=symbols_to_use, plc_type=plc_type)
             if not report.valid:
-                return json.dumps({"success": False, "errors": report.errors}, indent=2)
+                return json.dumps({"success": False, "errors": report.errors}, separators=(",", ":"))
             annotated_awl = generate_s7_awl_source(
                 report.normalized_networks,
                 symbols=symbols_to_use,
@@ -8092,12 +8121,11 @@ def s7_annotate_awl_code(
             "annotated_awl_path": str(artifact_path),
             "annotated_awl_source": annotated_awl,
             "normalized_networks": norm_nets,
-        }, indent=2)
+        }, separators=(",", ":"))
     except Exception as exc:
-        return json.dumps({"success": False, "error": f"Failed to annotate AWL code: {exc}"}, indent=2)
+        return json.dumps({"success": False, "error": f"Failed to annotate AWL code: {exc}"}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Get Cross-References"))
 def s7_get_cross_references(
     networks: Optional[List[Dict[str, Any]]] = None,
     awl_source_path: Optional[str] = None,
@@ -8120,10 +8148,10 @@ def s7_get_cross_references(
         if awl_source_path:
             p = Path(awl_source_path).expanduser()
             if not p.is_file():
-                return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, indent=2)
+                return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
             parsed = parse_s7_awl_source(p)
             if parsed.get("error"):
-                return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+                return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
             nets_to_use = parsed.get("networks", [])
         else:
             proj_dir = controller._resolve_project_dir(controller.project_name)
@@ -8137,14 +8165,13 @@ def s7_get_cross_references(
         return json.dumps({
             "success": False,
             "error": "No networks or AWL source provided to generate cross references.",
-        }, indent=2)
+        }, separators=(",", ":"))
 
     res = generate_cross_references(nets_to_use, symbols=symbols)
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Get Memory Usage Map"))
 def s7_get_memory_usage_map(
     networks: Optional[List[Dict[str, Any]]] = None,
     awl_source_path: Optional[str] = None,
@@ -8171,17 +8198,17 @@ def s7_get_memory_usage_map(
     """
     profile, profile_err = resolve_s7_plc_profile(plc_type)
     if profile_err or profile is None:
-        return json.dumps({"success": False, "error": profile_err}, indent=2)
+        return json.dumps({"success": False, "error": profile_err}, separators=(",", ":"))
 
     nets_to_use = networks
     if nets_to_use is None:
         if awl_source_path:
             p = Path(awl_source_path).expanduser()
             if not p.is_file():
-                return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, indent=2)
+                return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
             parsed = parse_s7_awl_source(p)
             if parsed.get("error"):
-                return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+                return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
             nets_to_use = parsed.get("networks", [])
         else:
             proj_dir = controller._resolve_project_dir(controller.project_name)
@@ -8195,14 +8222,13 @@ def s7_get_memory_usage_map(
         return json.dumps({
             "success": False,
             "error": "No networks or AWL source provided to generate memory usage map.",
-        }, indent=2)
+        }, separators=(",", ":"))
 
     res = generate_memory_usage_map(nets_to_use, profile=profile, symbols=symbols)
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Get Project Block Overview"))
 def s7_get_block_overview(project_path_or_name: Optional[str] = None) -> str:
     """
     Scans the STEP 7 project workspace and returns an overview of all program blocks
@@ -8214,10 +8240,10 @@ def s7_get_block_overview(project_path_or_name: Optional[str] = None) -> str:
     """
     res = inspect_project_blocks(project_dir_or_file=Path(project_path_or_name) if project_path_or_name else None)
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Analyze Program Safety"))
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Analyze Program Safety, XRef & Memory Map"))
 def s7_analyze_program(
     networks: Optional[List[Dict[str, Any]]] = None,
     awl_source_path: Optional[str] = None,
@@ -8225,10 +8251,13 @@ def s7_analyze_program(
     plc_type: str = "S7-300",
     blocks: Optional[Dict[str, Any]] = None,
     awl_source_paths: Optional[List[str]] = None,
+    include_cross_references: bool = False,
+    include_memory_map: bool = False,
 ) -> str:
     """
     Performs comprehensive static safety analysis on SIMATIC S7 Statement List (AWL/STL) code
-    across either a single block or multiple blocks simultaneously:
+    across either a single block or multiple blocks simultaneously, with optional cross-reference
+    and memory usage map generation:
       - Star-Delta contactor switching hazards (interlock + dead-time delay)
       - Duplicate coil assignments (=)
       - Unpaired SET/RESET coils (resolved across all supplied blocks)
@@ -8237,18 +8266,11 @@ def s7_analyze_program(
       - Nesting stack depth verification (<= 7)
       - Estimated CPU scan sweep time in microseconds
       - Overall safety score (0-100) and actionable recommendations
-
-    Args:
-        networks: Candidate networks list for single-block analysis.
-        awl_source_path: Optional path to a single AWL source file.
-        symbols: Optional symbol mappings.
-        plc_type: Target PLC family: 'S7-300', 'S7-400', or 'WinAC'.
-        blocks: Optional mapping of block_name -> list of network dicts or raw AWL string for multi-block analysis.
-        awl_source_paths: Optional list of AWL source file paths for multi-block program analysis.
+      - Optional full operand Cross-Reference Table & Memory Usage Map
     """
     profile, profile_err = resolve_s7_plc_profile(plc_type)
     if profile_err or profile is None:
-        return json.dumps({"success": False, "error": profile_err}, indent=2)
+        return json.dumps({"success": False, "error": profile_err}, separators=(",", ":"))
 
     blocks_map: Dict[str, List[Dict[str, Any]]] = {}
     if blocks:
@@ -8260,7 +8282,7 @@ def s7_analyze_program(
                 try:
                     parsed = parse_s7_awl_source(tmp_path)
                     if parsed.get("error"):
-                        return json.dumps({"success": False, "error": f"{bname}: {parsed['error']}"}, indent=2)
+                        return json.dumps({"success": False, "error": f"{bname}: {parsed['error']}"}, separators=(",", ":"))
                     blocks_map[str(bname)] = parsed.get("networks", [])
                 finally:
                     tmp_path.unlink(missing_ok=True)
@@ -8268,10 +8290,10 @@ def s7_analyze_program(
         for sp in awl_source_paths:
             p = Path(sp).expanduser()
             if not p.is_file():
-                return json.dumps({"success": False, "error": f"File not found: {sp}"}, indent=2)
+                return json.dumps({"success": False, "error": f"File not found: {sp}"}, separators=(",", ":"))
             parsed = parse_s7_awl_source(p)
             if parsed.get("error"):
-                return json.dumps({"success": False, "error": f"{sp}: {parsed['error']}"}, indent=2)
+                return json.dumps({"success": False, "error": f"{sp}: {parsed['error']}"}, separators=(",", ":"))
             bkey = str(parsed.get("block_name") or p.stem)
             blocks_map[bkey] = parsed.get("networks", [])
 
@@ -8279,28 +8301,37 @@ def s7_analyze_program(
         res = perform_deep_program_analysis(None, profile=profile, symbols=symbols, blocks=blocks_map)
         res["success"] = True
         res["plc_type"] = profile.name
-        return json.dumps(res, indent=2)
+        if include_cross_references:
+            combined_nets = [nw for nws in blocks_map.values() for nw in nws]
+            res["cross_references"] = json.loads(s7_get_cross_references(networks=combined_nets))
+        if include_memory_map:
+            combined_nets = [nw for nws in blocks_map.values() for nw in nws]
+            res["memory_usage_map"] = json.loads(s7_get_memory_usage_map(networks=combined_nets, plc_type=plc_type))
+        return json.dumps(res, separators=(",", ":"))
 
     nets_to_use = networks
     if nets_to_use is None and awl_source_path:
         p = Path(awl_source_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, indent=2)
+            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
         parsed = parse_s7_awl_source(p)
         if parsed.get("error"):
-            return json.dumps({"success": False, "error": parsed["error"]}, indent=2)
+            return json.dumps({"success": False, "error": parsed["error"]}, separators=(",", ":"))
         nets_to_use = parsed.get("networks", [])
 
     if not nets_to_use:
-        return json.dumps({"success": False, "error": "No networks or AWL source provided for program analysis."}, indent=2)
+        return json.dumps({"success": False, "error": "No networks or AWL source provided for program analysis."}, separators=(",", ":"))
 
     res = perform_deep_program_analysis(nets_to_use, profile=profile, symbols=symbols)
     res["success"] = True
     res["plc_type"] = profile.name
-    return json.dumps(res, indent=2)
+    if include_cross_references:
+        res["cross_references"] = json.loads(s7_get_cross_references(networks=nets_to_use))
+    if include_memory_map:
+        res["memory_usage_map"] = json.loads(s7_get_memory_usage_map(networks=nets_to_use, plc_type=plc_type))
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Auto-Detect STEP 7 Environment"))
 def s7_auto_detect_controllers() -> str:
     """
     Auto-detects the host SIMATIC STEP 7 Classic environment:
@@ -8311,10 +8342,9 @@ def s7_auto_detect_controllers() -> str:
     """
     res = detect_simatic_environment()
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate LAD Compliance"))
 def s7_validate_lad_compliance(
     source_code: Optional[str] = None,
     awl_source_path: Optional[str] = None,
@@ -8333,19 +8363,18 @@ def s7_validate_lad_compliance(
     if not code and awl_source_path:
         p = Path(awl_source_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, indent=2)
+            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
         code = p.read_text(encoding="utf-8", errors="ignore")
 
     if not code:
-        return json.dumps({"success": False, "error": "No source code or awl_source_path provided for LAD validation."}, indent=2)
+        return json.dumps({"success": False, "error": "No source code or awl_source_path provided for LAD validation."}, separators=(",", ":"))
 
     report = validate_lad_source(code)
     res = report.to_dict()
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Convert AWL to Pure LAD"))
 def s7_convert_to_ladder(
     source_code: Optional[str] = None,
     awl_source_path: Optional[str] = None,
@@ -8368,11 +8397,11 @@ def s7_convert_to_ladder(
     if not code and awl_source_path:
         p = Path(awl_source_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, indent=2)
+            return json.dumps({"success": False, "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
         code = p.read_text(encoding="utf-8", errors="ignore")
 
     if not code:
-        return json.dumps({"success": False, "error": "No source code or awl_source_path provided for conversion."}, indent=2)
+        return json.dumps({"success": False, "error": "No source code or awl_source_path provided for conversion."}, separators=(",", ":"))
 
     converted_code = convert_awl_to_pure_lad(code, block_title=block_title)
     report = validate_lad_source(converted_code)
@@ -8392,14 +8421,13 @@ def s7_convert_to_ladder(
         "violations_count": len(report.violations),
         "target_awl_path": saved_path,
         "converted_code": converted_code,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
 # Global runtime client instance for S7comm / PLCSIM tools
 runtime_client = S7RuntimeClient()
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="List Projects via COM"))
 def s7_com_list_projects() -> str:
     """
     Lists all Siemens STEP 7 projects registered in the native 32-bit STEP 7 Command Interface
@@ -8414,10 +8442,9 @@ def s7_com_list_projects() -> str:
         "user_project_count": len(user_projects),
         "user_projects": user_projects,
         "all_entries": projects,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="List Blocks via COM"))
 def s7_com_list_blocks(project_name: Optional[str] = None) -> str:
     """
     Lists all compiled blocks (OB, FC, FB, DB, SDB) and source files in a STEP 7 project
@@ -8434,10 +8461,9 @@ def s7_com_list_blocks(project_name: Optional[str] = None) -> str:
         "message": msg,
         "block_count": len(blocks),
         "blocks": blocks,
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read Block via COM"))
 def s7_com_read_block(
     block_name: str = "OB1",
     project_name: Optional[str] = None,
@@ -8463,8 +8489,7 @@ def s7_com_read_block(
                 "error": msg,
                 "block_name": block_name,
                 "project_name": eff_proj,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     raw_awl = export_path.read_text(encoding="utf-8", errors="ignore")
@@ -8475,10 +8500,9 @@ def s7_com_read_block(
     parsed["content_hash"] = compute_content_hash("awl", raw_awl)
     parsed["awl_source"] = raw_awl
     parsed["raw_awl"] = raw_awl
-    return json.dumps(parsed, indent=2)
+    return json.dumps(parsed, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=False, idempotent=True, title="Write Block via COM"))
 def s7_com_write_block(
     block_name: str = "OB1",
     source_code: Optional[str] = None,
@@ -8513,7 +8537,7 @@ def s7_com_write_block(
     if not candidate_code and awl_source_path:
         p = Path(awl_source_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "status": "REJECTED_BEFORE_WRITE", "error": f"File not found: {awl_source_path}"}, indent=2)
+            return json.dumps({"success": False, "status": "REJECTED_BEFORE_WRITE", "error": f"File not found: {awl_source_path}"}, separators=(",", ":"))
         candidate_code = p.read_text(encoding="utf-8", errors="ignore")
 
     if not candidate_code and networks is not None:
@@ -8525,7 +8549,7 @@ def s7_com_write_block(
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
                 "errors": report.errors,
                 "warnings": report.warnings,
-            }, indent=2)
+            }, separators=(",", ":"))
         m_blk = re.match(r"^([A-Za-z]+)\s*(\d+)$", blk_clean)
         b_type = m_blk.group(1).upper() if m_blk else "OB"
         b_num = int(m_blk.group(2)) if m_blk else 1
@@ -8542,7 +8566,7 @@ def s7_com_write_block(
             "status": "REJECTED_BEFORE_WRITE",
             "failure_category": FailureCategory.VALIDATION_ERROR.value,
             "error": "Provide source_code, networks, or awl_source_path.",
-        }, indent=2)
+        }, separators=(",", ":"))
 
     # Pre-flight validation for raw AWL code blocks before touching STEP 7
     first_header = next(
@@ -8559,7 +8583,7 @@ def s7_com_write_block(
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
                 "errors": pre_report.errors,
                 "warnings": pre_report.warnings,
-            }, indent=2)
+            }, separators=(",", ":"))
 
     eff_tlang = (target_language or ("DB" if is_data_or_type_block else None))
     if convert_to_lad and not is_data_or_type_block and (eff_tlang or "").upper() != "STL":
@@ -8616,7 +8640,7 @@ def s7_com_write_block(
             "details": comp_meta,
             "backup_awl": str(backup_path) if has_existing_backup else None,
             "rollback": rollback_info,
-        }, indent=2)
+        }, separators=(",", ":"))
 
     # 4. Readback verification via COM GenerateSource
     verify_path = new_s7_artifact_path(f"{blk_clean.lower()}-com-verify")
@@ -8630,7 +8654,7 @@ def s7_com_write_block(
             "error": ver_msg,
             "backup_awl": str(backup_path) if has_existing_backup else None,
             "rollback": rollback_info,
-        }, indent=2)
+        }, separators=(",", ":"))
 
     new_hash = compute_content_hash("awl", verify_path.read_text(encoding="utf-8", errors="ignore"))
     AUDIT_LOGGER.record(
@@ -8659,10 +8683,9 @@ def s7_com_write_block(
             "after_awl": str(after_path),
             "verify_awl": str(verify_path),
         },
-    }, indent=2)
+    }, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Ping S7 PLC or PLCSIM"))
 def s7_runtime_ping(
     host: str = "127.0.0.1",
     ip_address: Optional[str] = None,
@@ -8677,10 +8700,9 @@ def s7_runtime_ping(
     eff_host = ip_address or host
     res = runtime_client.ping(host=eff_host, port=port, rack=rack, slot=slot)
     res["success"] = bool(res.get("ok"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read Live PLC Memory"))
 def s7_runtime_read(
     address: str,
     data_type: Optional[str] = None,
@@ -8706,10 +8728,9 @@ def s7_runtime_read(
         project_name=project_name or controller.project_name,
     )
     res["success"] = bool(res.get("ok"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Write Live PLC Memory"))
 def s7_runtime_write(
     address: str,
     value: Any,
@@ -8753,7 +8774,7 @@ def s7_runtime_write(
         failure_category=res.get("failure_category"),
         details={"value": value, "data_type": data_type},
     )
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
 # ============================================================================
@@ -8775,7 +8796,7 @@ def s7_doctor() -> str:
         access_mode=ACTIVE_ACCESS_MODE,
     )
     rep["success"] = bool(rep.get("ok"))
-    return json.dumps(rep, indent=2)
+    return json.dumps(rep, separators=(",", ":"))
 
 
 @mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Generate AI Client MCP Config"))
@@ -8783,25 +8804,24 @@ def s7_generate_client_config(
     client: str = "all",
     mode: str = "read-write",
     writes_enabled: bool = False,
+    surface: str = "gateway",
+    enable_code_mode: bool = False,
 ) -> str:
-    """
-    Generates drop-in MCP client configurations for VS Code (.vscode/mcp.json),
-    Google Antigravity (mcp_config.json), OpenAI Codex (~/.codex/config.toml),
-    and Claude Code (.mcp.json + CLI command).
-    """
+    """Generate drop-in MCP configs for VS Code, Antigravity, Codex, or Claude Code."""
     try:
         res = generate_client_config(
             client=client,
             server_script=Path(__file__).resolve(),
             mode=mode,
             writes_enabled=writes_enabled,
+            surface=surface,
+            enable_code_mode=enable_code_mode,
         )
         res["success"] = True
-        return json.dumps(res, indent=2)
+        return _mcp_json(res, tool_name="s7_generate_client_config")
     except Exception as exc:
-        return json.dumps(
-            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": str(exc)},
-            indent=2,
+        return minify_json(
+            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": str(exc)}
         )
 
 
@@ -8812,36 +8832,57 @@ def s7_hw_catalog_search(
     query: str = "",
     family: Optional[str] = None,
     category: Optional[str] = None,
-    limit: int = 25,
+    limit: int = 12,
+    cursor: int = 0,
+    format: str = "auto",
 ) -> str:
-    """
-    Searches the built-in Siemens STEP 7 Classic MLFB hardware catalog (S7-300, S7-400, ET200M, WinAC)
-    for mounting rails, power supplies (PS), CPUs, interface modules (IM), DI/DO/AI/AO signal modules,
-    communication processors (CP), and function modules (FM).
-    """
-    matches = search_hardware_catalog(query=query, family=family, category=category, max_results=limit)
-    return json.dumps(
-        {
-            "success": True,
-            "count": len(matches),
-            "catalog_total": len(S7_HARDWARE_CATALOG),
-            "modules": matches,
-        },
-        indent=2,
+    """Search authentic Siemens S7-300/400/ET200M hardware MLFB modules with pagination."""
+    all_matches = search_hardware_catalog(
+        query=query, family=family, category=category, max_results=len(S7_HARDWARE_CATALOG)
     )
+    start = max(0, int(cursor))
+    cap = max(1, min(int(limit), 50))
+    page = all_matches[start : start + cap]
+    next_cursor = (start + cap) if (start + cap) < len(all_matches) else None
+    compact_modules = [
+        {
+            "mlfb": m.get("mlfb"),
+            "short_name": m.get("short_name") or m.get("name"),
+            "family": m.get("family"),
+            "category": m.get("category"),
+            "input_bytes": m.get("input_bytes", 0),
+            "output_bytes": m.get("output_bytes", 0),
+            "backplane_ma": m.get("backplane_ma", 0),
+        }
+        for m in page
+    ]
+    payload: Dict[str, Any] = {
+        "success": True,
+        "count": len(compact_modules),
+        "total_matching": len(all_matches),
+        "catalog_total": len(S7_HARDWARE_CATALOG),
+        "modules": compact_modules,
+    }
+    if next_cursor is not None:
+        payload["next_cursor"] = next_cursor
+    return _mcp_json(payload, tool_name="s7_hw_catalog_search", format_mode=format)
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Configure Station & DIN Rail"))
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Configure Station, CPU Properties & Distributed I/O"))
 def s7_hw_configure_station(
     station_name: str = "SIMATIC 300(1)",
     plc_family: str = "S7-300",
     modules: Optional[List[Dict[str, Any]]] = None,
+    cpu_properties: Optional[Dict[str, Any]] = None,
+    distributed_stations: Optional[List[Dict[str, Any]]] = None,
     step7_version: str = "V5.6",
 ) -> str:
     """
-    Creates or replaces a complete SIMATIC 300/400/WinAC station hardware configuration and populates
-    its DIN rail / racks with modules (PS, CPU, IM, DI, DO, AI, AO, CP, FM).
-    Automatically assigns non-overlapping I/O byte addresses and validates slot rules & backplane power budget.
+    Creates or replaces a complete SIMATIC 300/400/WinAC station hardware configuration including:
+      - Central DIN rail / racks (PS, CPU, IM, DI, DO, AI, AO, CP, FM)
+      - CPU system properties (clock_memory_byte, retentive_mb_bytes, ob35_cycle_ms, cycle_monitor_ms, pii_size_bytes, piq_size_bytes)
+      - Distributed PROFIBUS DP / PROFINET IO stations (e.g., ET 200M IM 153-1 / IM 153-4 PN) and their remote modules.
+    Automatically assigns non-overlapping I/O byte addresses and validates slot rules, CPU bounds, and backplane power budget.
     """
     denied = _check_access_mode("s7_hw_configure_station", AccessMode.READ_WRITE)
     if denied:
@@ -8851,6 +8892,7 @@ def s7_hw_configure_station(
         station_name=station_name,
         plc_family=plc_family.upper(),
         step7_version=step7_version,
+        cpu_properties=CpuProperties.from_dict(cpu_properties),
     )
     add_errors: List[str] = []
     for mod in modules or []:
@@ -8870,6 +8912,33 @@ def s7_hw_configure_station(
         if not ok and err:
             add_errors.append(err)
 
+    for ds in distributed_stations or []:
+        ok, _, err = cfg.add_distributed_station(
+            station_name=str(ds.get("station_name") or "ET200M_1"),
+            bus_type=str(ds.get("bus_type") or "PROFIBUS"),
+            interface_mlfb=ds.get("interface_mlfb"),
+            dp_address=ds.get("dp_address"),
+            ip_address=ds.get("ip_address"),
+            subnet_mask=ds.get("subnet_mask"),
+            device_name=ds.get("device_name"),
+            subnet_ref=ds.get("subnet_ref"),
+        )
+        if not ok and err:
+            add_errors.append(err)
+            continue
+        ds_name = str(ds.get("station_name") or "ET200M_1")
+        for dm in ds.get("modules") or []:
+            ok_m, _, err_m = cfg.add_distributed_module(
+                station_name=ds_name,
+                slot=int(dm["slot"]),
+                module=str(dm.get("mlfb") or dm.get("module") or dm.get("name") or ""),
+                input_start=dm.get("input_start"),
+                output_start=dm.get("output_start"),
+                parameters=dm.get("parameters"),
+            )
+            if not ok_m and err_m:
+                add_errors.append(err_m)
+
     HW_STATIONS[cfg.station_name] = cfg
     validation = cfg.validate()
     cfg_text = cfg.generate_cfg()
@@ -8882,12 +8951,10 @@ def s7_hw_configure_station(
             "validation": validation,
             "station": cfg.to_dict(),
             "content_hash": compute_content_hash("cfg", cfg_text),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Add Module to DIN Rail"))
 def s7_hw_add_module(
     slot: int,
     module: str,
@@ -8930,8 +8997,7 @@ def s7_hw_add_module(
                 "failure_category": FailureCategory.HW_CONFIG_ERROR.value,
                 "error": err,
                 "station_name": cfg.station_name,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     validation = cfg.validate()
     return json.dumps(
@@ -8940,12 +9006,10 @@ def s7_hw_add_module(
             "station_name": cfg.station_name,
             "module": placed.to_dict() if placed else None,
             "validation": validation,
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, title="Remove Module from DIN Rail"))
 def s7_hw_remove_module(
     slot: int,
     station_name: str = "SIMATIC 300(1)",
@@ -8963,14 +9027,12 @@ def s7_hw_remove_module(
                 "success": False,
                 "failure_category": FailureCategory.TARGET_NOT_FOUND.value,
                 "error": f"Station '{station_name}' not found.",
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     ok, msg = cfg.remove_module(rack=rack, slot=slot)
-    return json.dumps({"success": ok, "message": msg, "validation": cfg.validate()}, indent=2)
+    return json.dumps({"success": ok, "message": msg, "validation": cfg.validate()}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate Station Hardware"))
 def s7_hw_validate_station(station_name: str = "SIMATIC 300(1)") -> str:
     """Validates DIN-rail slot rules, multi-slot collisions, backplane 5V mA power budget, I/O overlaps, and IP/MPI/DP networking."""
     cfg = HW_STATIONS.get(station_name)
@@ -8980,14 +9042,12 @@ def s7_hw_validate_station(station_name: str = "SIMATIC 300(1)") -> str:
                 "success": False,
                 "failure_category": FailureCategory.TARGET_NOT_FOUND.value,
                 "error": f"Station '{station_name}' not found.",
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     val = cfg.validate()
-    return json.dumps({"success": val["valid"], "station_name": station_name, "validation": val, "station": cfg.to_dict()}, indent=2)
+    return json.dumps({"success": val["valid"], "station_name": station_name, "validation": val, "station": cfg.to_dict()}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Export Station .cfg"))
 def s7_hw_export_cfg(
     station_name: str = "SIMATIC 300(1)",
     output_path: Optional[str] = None,
@@ -9001,7 +9061,7 @@ def s7_hw_export_cfg(
         out_p = Path(output_path) if output_path else new_s7_artifact_path(f"{station_name.lower()}-hw", suffix=".cfg")
         ok, msg, meta = controller.com_bridge.export_station_cfg(out_p, project_name=from_com_project, station_name=station_name)
         if not ok:
-            return json.dumps({"success": False, "failure_category": FailureCategory.COM_UNAVAILABLE.value, "error": msg, "details": meta}, indent=2)
+            return json.dumps({"success": False, "failure_category": FailureCategory.COM_UNAVAILABLE.value, "error": msg, "details": meta}, separators=(",", ":"))
         cfg_text = out_p.read_text(encoding="utf-8", errors="ignore")
         parsed = parse_station_cfg(cfg_text)
         HW_STATIONS[parsed.station_name] = parsed
@@ -9013,8 +9073,7 @@ def s7_hw_export_cfg(
                 "content_hash": compute_content_hash("cfg", cfg_text),
                 "station": parsed.to_dict(),
                 "cfg_text": cfg_text,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     cfg = HW_STATIONS.get(station_name)
@@ -9024,8 +9083,7 @@ def s7_hw_export_cfg(
                 "success": False,
                 "failure_category": FailureCategory.TARGET_NOT_FOUND.value,
                 "error": f"Station '{station_name}' not found in session.",
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     cfg_text = cfg.generate_cfg()
     safe_name = re.sub(r"[^A-Za-z0-9_\-]+", "_", station_name.lower())
@@ -9040,12 +9098,10 @@ def s7_hw_export_cfg(
             "content_hash": compute_content_hash("cfg", cfg_text),
             "validation": cfg.validate(),
             "cfg_text": cfg_text,
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Import Station .cfg"))
 def s7_hw_import_cfg(
     cfg_path: Optional[str] = None,
     cfg_text: Optional[str] = None,
@@ -9066,12 +9122,12 @@ def s7_hw_import_cfg(
     if cfg_path:
         p = Path(cfg_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"File not found: {cfg_path}"}, indent=2)
+            return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"File not found: {cfg_path}"}, separators=(",", ":"))
         text = p.read_text(encoding="utf-8", errors="ignore")
         resolved_path = p
 
     if not text.strip():
-        return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": "Provide cfg_path or cfg_text."}, indent=2)
+        return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": "Provide cfg_path or cfg_text."}, separators=(",", ":"))
 
     parsed = parse_station_cfg(text)
     if station_name:
@@ -9096,8 +9152,7 @@ def s7_hw_import_cfg(
             "station": parsed.to_dict(),
             "com_import": com_result,
             "content_hash": compute_content_hash("cfg", text),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
@@ -9113,7 +9168,7 @@ def s7_hw_compile_station(
 
     cfg = HW_STATIONS.get(station_name)
     if cfg is None:
-        return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"Station '{station_name}' not found."}, indent=2)
+        return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"Station '{station_name}' not found."}, separators=(",", ":"))
     validation = cfg.validate()
     if not validation["valid"]:
         return json.dumps(
@@ -9122,8 +9177,7 @@ def s7_hw_compile_station(
                 "failure_category": FailureCategory.HW_CONFIG_ERROR.value,
                 "error": "Station hardware configuration failed validation; fix errors before compiling.",
                 "validation": validation,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     cfg_text = cfg.generate_cfg()
     cfg_path = save_s7_artifact(cfg_text, new_s7_artifact_path("hw-compile", suffix=".cfg"))
@@ -9137,8 +9191,7 @@ def s7_hw_compile_station(
                 "cfg_path": str(cfg_path),
                 "validation": validation,
                 "details": meta,
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     return json.dumps(
         {
@@ -9147,22 +9200,19 @@ def s7_hw_compile_station(
             "message": "Station hardware validated and STEP 7 .cfg artifact generated (live COM offline).",
             "cfg_path": str(cfg_path),
             "validation": validation,
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
 # --- Complete IEC 61131-3 Language Suite (FBD, SCL, S7-GRAPH, DB, UDT) ---
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate FBD Compliance"))
 def s7_validate_fbd_compliance(source_code: str) -> str:
     """Validates whether Siemens STEP 7 AWL/FBD source code is 100% pure FBD/FUP compliant (BLKLANG='00003')."""
     res = validate_fbd_source(source_code)
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Convert AWL to Pure FBD"))
 def s7_convert_to_fbd(
     source_code: str,
     block_title: Optional[str] = None,
@@ -9177,18 +9227,16 @@ def s7_convert_to_fbd(
         saved_path = str(p.resolve())
     res["target_awl_path"] = saved_path
     res["success"] = True
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate SCL Source"))
 def s7_validate_scl(scl_code: str) -> str:
     """Validates Siemens STEP 7 Classic SCL (IEC 61131-3 Structured Text) syntax, block headers, balanced blocks, and common C-style mistakes."""
     res = validate_scl_source(scl_code)
     res["success"] = bool(res.get("valid"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write & Compile SCL Block"))
 def s7_write_scl_block(
     scl_code: str,
     block_name: str = "FC1",
@@ -9214,8 +9262,7 @@ def s7_write_scl_block(
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
                 "errors": val["errors"],
                 "warnings": val["warnings"],
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     blk_clean = re.sub(r"\s+", "", block_name.strip().upper())
@@ -9236,8 +9283,7 @@ def s7_write_scl_block(
                 "content_hash": content_hash,
                 "message": cli_msg,
                 "warnings": val["warnings"],
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     should_compile_com = bool(compile_via_com or (project_name and project_name.strip()))
@@ -9260,8 +9306,7 @@ def s7_write_scl_block(
                 "message": com_msg,
                 "details": meta,
                 "warnings": val["warnings"],
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     return json.dumps(
@@ -9274,12 +9319,10 @@ def s7_write_scl_block(
             "scl_path": str(scl_path),
             "content_hash": content_hash,
             "warnings": val["warnings"],
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate S7-GRAPH SFC"))
 def s7_validate_graph_sfc(
     fb_number: int,
     steps: List[Dict[str, Any]],
@@ -9293,10 +9336,9 @@ def s7_validate_graph_sfc(
     """
     res = validate_and_generate_graph_sfc(fb_number=fb_number, steps=steps, transitions=transitions, title=title)
     res["success"] = bool(res.get("valid"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write S7-GRAPH Block"))
 def s7_write_graph_block(
     fb_number: int,
     steps: List[Dict[str, Any]],
@@ -9319,8 +9361,7 @@ def s7_write_graph_block(
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
                 "errors": res["errors"],
                 "warnings": res["warnings"],
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     blk_clean = f"FB{fb_number}"
     gr7_path = save_s7_artifact(res["gr7_source"], new_s7_artifact_path(f"{blk_clean.lower()}-graph", suffix=".gr7"))
@@ -9342,8 +9383,7 @@ def s7_write_graph_block(
                 "details": meta,
                 "warnings": res["warnings"],
                 "gr7_source": res["gr7_source"],
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     return json.dumps(
         {
@@ -9356,12 +9396,10 @@ def s7_write_graph_block(
             "content_hash": res["content_hash"],
             "warnings": res["warnings"],
             "gr7_source": res["gr7_source"],
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Create Global or Instance Data Block"))
 def s7_create_data_block(
     db_number: int,
     fields: Optional[List[Dict[str, Any]]] = None,
@@ -9386,8 +9424,7 @@ def s7_create_data_block(
     )
     if not res.get("valid"):
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": res.get("errors", [])},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": res.get("errors", [])}, separators=(",", ":"),
         )
     blk_clean = f"DB{db_number}"
     db_path = save_s7_artifact(res["awl_source"], new_s7_artifact_path(f"{blk_clean.lower()}-source", suffix=".awl"))
@@ -9400,10 +9437,9 @@ def s7_create_data_block(
         )
         res["com_compile"] = {"ok": ok_com, "message": com_msg, "details": meta}
         res["success"] = ok_com
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Create User-Defined Type (UDT)"))
 def s7_create_udt(
     udt_number: int,
     fields: List[Dict[str, Any]],
@@ -9419,8 +9455,7 @@ def s7_create_udt(
     res = generate_udt_source(udt_number=udt_number, fields=fields, title=title)
     if not res.get("valid"):
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": res.get("errors", [])},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": res.get("errors", [])}, separators=(",", ":"),
         )
     blk_clean = f"UDT{udt_number}"
     udt_path = save_s7_artifact(res["awl_source"], new_s7_artifact_path(f"{blk_clean.lower()}-source", suffix=".awl"))
@@ -9432,12 +9467,11 @@ def s7_create_udt(
         )
         res["com_compile"] = {"ok": ok_com, "message": com_msg, "details": meta}
         res["success"] = ok_com
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
 # --- Project Tree & Block Lifecycle Tools ---
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Create Project via COM"))
 def s7_com_create_project(
     project_name: str,
     project_path: Optional[str] = None,
@@ -9459,17 +9493,15 @@ def s7_com_create_project(
     payload: Dict[str, Any] = {"success": ok, "message": msg, "details": meta}
     if not ok and isinstance(meta, dict) and meta.get("failure_category"):
         payload["failure_category"] = meta["failure_category"]
-    return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Browse Project Tree"))
 def s7_com_browse_project_tree(project_name: Optional[str] = None) -> str:
     """Returns the complete SIMATIC Manager project hierarchy (stations, programs, blocks, sources, symbol tables)."""
     ok, tree, msg = controller.com_bridge.browse_project_tree(project_name=project_name)
-    return json.dumps({"success": ok, "message": msg, "tree": tree}, indent=2)
+    return json.dumps({"success": ok, "message": msg, "tree": tree}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Copy Block via COM"))
 def s7_com_copy_block(
     source_block: str,
     target_block: str,
@@ -9483,10 +9515,9 @@ def s7_com_copy_block(
     ok, msg, meta = controller.com_bridge.copy_block(
         source_block=source_block, target_block=target_block, project_name=project_name, target_project=target_project
     )
-    return json.dumps({"success": ok, "message": msg, "details": meta}, indent=2)
+    return json.dumps({"success": ok, "message": msg, "details": meta}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, title="Delete Block via COM"))
 def s7_com_delete_block(
     block_name: str,
     project_name: Optional[str] = None,
@@ -9502,15 +9533,13 @@ def s7_com_delete_block(
                 "success": False,
                 "failure_category": FailureCategory.WRITE_GUARDRAIL_BLOCKED.value,
                 "error": "Pass confirm_delete=True to authorize block deletion.",
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     ok, msg, meta = controller.com_bridge.delete_block(block_name=block_name, project_name=project_name)
     AUDIT_LOGGER.record(tool="s7_com_delete_block", action="delete_block", target=f"{project_name}/{block_name}", success=ok, status="SUCCESS" if ok else "FAILED")
-    return json.dumps({"success": ok, "message": msg, "details": meta}, indent=2)
+    return json.dumps({"success": ok, "message": msg, "details": meta}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Download Blocks to PLC/PLCSIM"))
 def s7_com_download_blocks(
     blocks: List[str],
     project_name: Optional[str] = None,
@@ -9549,8 +9578,7 @@ def s7_com_download_blocks(
                     "(2) environment variable S7_WRITES_ENABLED=true, and "
                     "(3) confirm_live_write=True."
                 ),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     ok, msg, meta = controller.com_bridge.download_blocks(
         block_names=blocks,
@@ -9643,10 +9671,9 @@ def s7_com_download_blocks(
         payload["tcp_fallback"] = tcp_fallback_details
     if online_verification is not None:
         payload["online_verification"] = online_verification
-    return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Upload Station from PLC"))
 def s7_com_upload_station(
     project_name: Optional[str] = None,
     rack: int = 0,
@@ -9661,10 +9688,9 @@ def s7_com_upload_station(
     ok, msg, meta = controller.com_bridge.upload_station(
         project_name=project_name, rack=rack, slot=slot, address=address, subnet_type=subnet_type
     )
-    return json.dumps({"success": ok, "message": msg, "details": meta}, indent=2)
+    return json.dumps({"success": ok, "message": msg, "details": meta}, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Export Symbol Table via COM"))
 def s7_com_export_symbols(
     project_name: Optional[str] = None,
     output_path: Optional[str] = None,
@@ -9673,7 +9699,7 @@ def s7_com_export_symbols(
     out_p = Path(output_path).expanduser() if output_path else new_s7_artifact_path("com-symbols", suffix=".asc")
     ok, msg_or_path = controller.com_bridge.export_symbols(output_path=out_p, project_name=project_name)
     if not ok:
-        return json.dumps({"success": False, "failure_category": FailureCategory.COM_UNAVAILABLE.value, "error": msg_or_path}, indent=2)
+        return json.dumps({"success": False, "failure_category": FailureCategory.COM_UNAVAILABLE.value, "error": msg_or_path}, separators=(",", ":"))
     parsed = parse_s7_symbol_table(out_p)
     return json.dumps(
         {
@@ -9682,12 +9708,10 @@ def s7_com_export_symbols(
             "symbol_file_path": str(out_p),
             "symbol_count": parsed.get("symbol_count", 0),
             "symbols": parsed.get("symbols", []),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Import Symbol Table via COM"))
 def s7_com_import_symbols(
     symbols: Optional[Any] = None,
     symbol_file_path: Optional[str] = None,
@@ -9702,19 +9726,19 @@ def s7_com_import_symbols(
     if symbol_file_path:
         p = Path(symbol_file_path).expanduser()
         if not p.is_file():
-            return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"Symbol file not found: {symbol_file_path}"}, indent=2)
+            return json.dumps({"success": False, "failure_category": FailureCategory.TARGET_NOT_FOUND.value, "error": f"Symbol file not found: {symbol_file_path}"}, separators=(",", ":"))
         target_path = p
         parsed = parse_s7_symbol_table(p)
         symbol_count = parsed.get("symbol_count", 0)
     elif symbols is not None:
         errors, entries = _validate_symbol_map(symbols)
         if errors:
-            return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": errors}, indent=2)
+            return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "errors": errors}, separators=(",", ":"))
         asc_txt = generate_s7_symbol_asc(entries)
         target_path = save_s7_artifact(asc_txt, new_s7_artifact_path("com-import-symbols", suffix=".asc"))
         symbol_count = len(entries)
     else:
-        return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": "Provide symbols or symbol_file_path."}, indent=2)
+        return json.dumps({"success": False, "failure_category": FailureCategory.VALIDATION_ERROR.value, "error": "Provide symbols or symbol_file_path."}, separators=(",", ":"))
 
     ok, msg = controller.com_bridge.import_symbols(input_path=target_path, project_name=project_name)
     AUDIT_LOGGER.record(tool="s7_com_import_symbols", action="import_symbols", target=str(project_name or "active"), success=ok, status="SUCCESS" if ok else "FAILED")
@@ -9725,12 +9749,10 @@ def s7_com_import_symbols(
             "message": msg,
             "symbol_count": symbol_count,
             "symbol_file_path": str(target_path),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Compare Two Blocks"))
 def s7_compare_blocks(
     source_a: str,
     source_b: str,
@@ -9751,14 +9773,12 @@ def s7_compare_blocks(
             "hash_b": hash_b,
             "diff_line_count": len(diff_lines),
             "unified_diff": "\n".join(diff_lines),
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
 # --- Full S7-PLCSIM & Deterministic Virtual S7 PLC Simulation Tools ---
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Start/Stop S7-PLCSIM Simulation"))
 def s7_plcsim_start_stop(
     action: str,
     run_mode: str = "RUN_P",
@@ -9815,19 +9835,25 @@ def s7_plcsim_start_stop(
             "worker_backend": result.get("worker_backend"),
         },
     )
-    return json.dumps(result, indent=2)
+    return json.dumps(result, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Control S7-PLCSIM Lifecycle"))
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Control S7-PLCSIM Lifecycle, Scan & Snapshots"))
 def s7_plcsim_control(
     action: str,
     state: Optional[str] = None,
     scan_mode: Optional[str] = None,
+    cycles: int = 1,
     plc_file_path: Optional[str] = None,
+    launch_if_closed: bool = False,
+    disconnect_on_stop: bool = False,
+    timeout_s: float = 15.0,
 ) -> str:
     """
-    Controls Siemens S7-PLCSIM via the persistent 32-bit S7ProSim COM worker:
-    action in {'start', 'stop', 'connect', 'disconnect', 'get_state', 'set_state', 'set_scan_mode', 'save_plc', 'load_plc'}.
+    Unified Siemens S7-PLCSIM 32-bit COM (S7wspsmx.S7ProSim.1) lifecycle controller:
+      action in {'start', 'stop', 'connect', 'disconnect', 'get_state', 'set_state',
+                 'set_scan_mode', 'step_scan', 'save_plc', 'load_plc'}.
+    Consolidates start/stop verification, scan-mode selection, deterministic single-scan stepping, and .plc snapshots.
     """
     act = action.strip().lower()
     if act != "get_state":
@@ -9841,10 +9867,31 @@ def s7_plcsim_control(
             run_mode=(state or "RUN_P"),
             scan_mode=scan_mode,
             auto_connect=True,
-            disconnect_on_stop=False,
-            timeout_s=15.0,
+            launch_if_closed=launch_if_closed,
+            disconnect_on_stop=disconnect_on_stop,
+            timeout_s=timeout_s,
         )
-        return json.dumps(res, indent=2)
+        AUDIT_LOGGER.record(
+            tool="s7_plcsim_control",
+            action=f"plcsim_{act}",
+            target="S7-PLCSIM",
+            success=bool(res.get("success", res.get("ok"))),
+            status="SUCCESS" if res.get("success", res.get("ok")) else "FAILED",
+        )
+        return json.dumps(res, separators=(",", ":"))
+
+    if act == "step_scan":
+        res = runtime_client.com_bridge.worker.call("plcsim_step_scan", {"cycles": max(1, int(cycles))}, timeout_s=timeout_s)
+        res["success"] = bool(res.get("ok"))
+        return json.dumps(res, separators=(",", ":"))
+
+    if act in ("save_plc", "load_plc"):
+        target = plc_file_path or str(new_s7_artifact_path("plcsim-snapshot", suffix=".plc"))
+        cmd = "plcsim_save_plc" if act == "save_plc" else "plcsim_load_plc"
+        res = runtime_client.com_bridge.worker.call(cmd, {"file_path": target}, timeout_s=timeout_s)
+        res["success"] = bool(res.get("ok"))
+        res["file_path"] = target
+        return json.dumps(res, separators=(",", ":"))
 
     cmd_map = {
         "connect": ("plcsim_connect", {}),
@@ -9852,25 +9899,21 @@ def s7_plcsim_control(
         "get_state": ("plcsim_get_state", {}),
         "set_state": ("plcsim_set_state", {"state": (state or "RUN_P").upper()}),
         "set_scan_mode": ("plcsim_set_scan_mode", {"scan_mode": (scan_mode or "SINGLE").upper()}),
-        "save_plc": ("plcsim_save_plc", {"file_path": plc_file_path or ""}),
-        "load_plc": ("plcsim_load_plc", {"file_path": plc_file_path or ""}),
     }
     if act not in cmd_map:
         return json.dumps(
             {
                 "success": False,
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
-                "error": f"Unknown PLCSIM action '{action}'. Valid: {sorted(list(cmd_map.keys()) + ['start', 'stop'])}",
-            },
-            indent=2,
+                "error": f"Unknown PLCSIM action '{action}'. Valid: {sorted(list(cmd_map.keys()) + ['start', 'stop', 'step_scan', 'save_plc', 'load_plc'])}",
+            }, separators=(",", ":"),
         )
     cmd, params = cmd_map[act]
-    res = runtime_client.com_bridge.worker.call(cmd, params, timeout_s=10.0)
+    res = runtime_client.com_bridge.worker.call(cmd, params, timeout_s=timeout_s)
     res["success"] = bool(res.get("ok"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Step S7-PLCSIM Scan Cycles"))
 def s7_plcsim_step_scan(cycles: int = 1) -> str:
     """Executes deterministic single-scan cycles in Siemens S7-PLCSIM via S7ProSim.ExecuteSingleScan."""
     denied = _check_access_mode("s7_plcsim_step_scan", AccessMode.READ_WRITE)
@@ -9878,10 +9921,9 @@ def s7_plcsim_step_scan(cycles: int = 1) -> str:
         return denied
     res = runtime_client.com_bridge.worker.call("plcsim_step_scan", {"cycles": max(1, int(cycles))}, timeout_s=15.0)
     res["success"] = bool(res.get("ok"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Save/Load S7-PLCSIM Snapshot"))
 def s7_plcsim_snapshot(
     action: str = "save",
     file_path: Optional[str] = None,
@@ -9892,13 +9934,13 @@ def s7_plcsim_snapshot(
         return denied
     act = action.strip().lower()
     if act not in ("save", "load"):
-        return json.dumps({"success": False, "error": "action must be 'save' or 'load'"}, indent=2)
+        return json.dumps({"success": False, "error": "action must be 'save' or 'load'"}, separators=(",", ":"))
     target = file_path or str(new_s7_artifact_path("plcsim-snapshot", suffix=".plc"))
     cmd = "plcsim_save_plc" if act == "save" else "plcsim_load_plc"
     res = runtime_client.com_bridge.worker.call(cmd, {"file_path": target}, timeout_s=15.0)
     res["success"] = bool(res.get("ok"))
     res["file_path"] = target
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
 _VERIFICATION_STUDIO_SESSION: Optional[Any] = None
@@ -9913,7 +9955,6 @@ def _get_verification_studio_session() -> Any:
     return _VERIFICATION_STUDIO_SESSION
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Load Siemens Verification Preset or Program"))
 def s7_sim_load_verification_preset(
     preset_id: str = "conveyor_motor",
     custom_source: Optional[str] = None,
@@ -9952,10 +9993,9 @@ def s7_sim_load_verification_preset(
         success=out["success"],
         status="SUCCESS" if out["success"] else "FAILED",
     )
-    return json.dumps(out, indent=2)
+    return json.dumps(out, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Run Automated Siemens FAT Suite"))
 def s7_sim_run_fat_suite(
     preset_id: Optional[str] = None,
     test_id: Optional[str] = None,
@@ -9970,7 +10010,7 @@ def s7_sim_run_fat_suite(
     if preset_id:
         lr = sess.load_preset(preset_id)
         if not lr.get("ok"):
-            return json.dumps({"success": False, "error": lr.get("error")}, indent=2)
+            return json.dumps({"success": False, "error": lr.get("error")}, separators=(",", ":"))
     summary = sess.run_fat_suite(test_id=test_id)
     out: Dict[str, Any] = {
         "success": bool(summary.get("ok")),
@@ -9979,10 +10019,9 @@ def s7_sim_run_fat_suite(
     if include_certificate and summary.get("ok"):
         rep = sess.export_fat_report(fmt="markdown")
         out["certificate_markdown"] = rep.get("content", "")
-    return json.dumps(out, indent=2)
+    return json.dumps(out, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Inject Hardware/OB Fault into Siemens Simulator"))
 def s7_sim_inject_fault(
     fault_id: str,
     active: bool = True,
@@ -10008,8 +10047,7 @@ def s7_sim_inject_fault(
                 "success": False,
                 "failure_category": FailureCategory.VALIDATION_ERROR.value,
                 "error": res.get("error"),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     if step_cycles > 0:
         sess.step(cycles=max(1, min(int(step_cycles), 200)), force_step=True)
@@ -10022,8 +10060,7 @@ def s7_sim_inject_fault(
             "cpu_mode": snap["cpu"]["mode"],
             "leds": snap["cpu"]["leds"],
             "recent_diagnostics": snap["diagnostic_buffer"][:5],
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
@@ -10074,7 +10111,6 @@ def _read_virtual_with_expected_hint(addr: str, expected: Any = None, explicit_d
     return VIRTUAL_PLC.read_address(target_addr, data_type=dtype)
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Load Block into Virtual S7 PLC"))
 def s7_virtual_plc_load(
     block_name: str = "OB1",
     source_code: str = "",
@@ -10112,8 +10148,7 @@ def s7_virtual_plc_load(
                     "success": False,
                     "ok": False,
                     "error": f"Source file not found: {awl_source_path}",
-                },
-                indent=2,
+                }, separators=(",", ":"),
             )
         code = src_p.read_text(encoding="utf-8", errors="replace")
 
@@ -10131,8 +10166,7 @@ def s7_virtual_plc_load(
                     "error": "Validation failed while generating AWL from networks.",
                     "errors": val_report.errors,
                     "warnings": val_report.warnings,
-                },
-                indent=2,
+                }, separators=(",", ":"),
             )
         code = generate_s7_awl_source(
             networks=val_report.normalized_networks,
@@ -10147,8 +10181,7 @@ def s7_virtual_plc_load(
                 "success": False,
                 "ok": False,
                 "error": "Provide `source_code`, `networks`, or `awl_source_path` to load a block.",
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     res = VIRTUAL_PLC.load_block(block_name=block_name, awl_source=code, language=language)
@@ -10157,10 +10190,9 @@ def s7_virtual_plc_load(
     res["loaded_blocks"] = sorted(VIRTUAL_PLC.blocks.keys())
     res["loaded_dbs"] = sorted(VIRTUAL_PLC.dbs.keys())
     res["success"] = bool(res.get("ok"))
-    return json.dumps(res, indent=2)
+    return json.dumps(res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Step Virtual S7 PLC Simulation"))
 def s7_virtual_plc_step(
     cycles: int = 1,
     tick_ms: int = 100,
@@ -10191,10 +10223,9 @@ def s7_virtual_plc_step(
         observed[label] = VIRTUAL_PLC.read_address(addr, data_type=dtype)
     step_res["observed"] = observed
     step_res["success"] = bool(step_res.get("ok"))
-    return json.dumps(step_res, indent=2)
+    return json.dumps(step_res, separators=(",", ":"))
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Inspect Virtual S7-300 CPU State"))
 def s7_virtual_plc_inspect(max_bytes_scan: int = 256) -> str:
     """
     Returns a complete structured diagnostic snapshot of the Virtual S7-300 CPU:
@@ -10204,7 +10235,7 @@ def s7_virtual_plc_inspect(max_bytes_scan: int = 256) -> str:
     """
     state = VIRTUAL_PLC.inspect_state(max_bytes_scan=max_bytes_scan)
     state["success"] = True
-    return json.dumps(state, indent=2)
+    return json.dumps(state, separators=(",", ":"))
 
 
 @mcp.tool(annotations=make_tool_annotations(read_only=False, title="Run Automated Simulation Scenario"))
@@ -10359,8 +10390,7 @@ def s7_plcsim_run_scenario(
             "total_steps": len(report_steps),
             "passed_steps": sum(1 for s in report_steps if s["passed"]),
             "steps": report_steps,
-        },
-        indent=2,
+        }, separators=(",", ":"),
     )
 
 
@@ -10399,17 +10429,15 @@ def s7_run_closed_loop_sim(
             reset_memory=reset_memory,
         )
         res["supported_stdlib_blocks"] = sorted(S7_STDLIB_SCHEMAS.keys())
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "ok": False, "error": str(exc)},
-            indent=2,
+            {"success": False, "ok": False, "error": str(exc)}, separators=(",", ":"),
         )
 
 
 # --- High-Speed Pooled Monitoring, Watch Tables & CPU Diagnostics ---
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="High-Speed Batch Read"))
 def s7_runtime_batch_read(
     items: List[Any],
     host: str = "127.0.0.1",
@@ -10432,15 +10460,13 @@ def s7_runtime_batch_read(
             project_name=project_name or controller.project_name,
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="High-Speed Batch Write"))
 def s7_runtime_batch_write(
     items: List[Dict[str, Any]],
     host: str = "127.0.0.1",
@@ -10476,15 +10502,13 @@ def s7_runtime_batch_write(
             status=res.get("status", "SUCCESS" if res["success"] else "FAILED"),
             failure_category=res.get("failure_category"),
         )
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Monitor Watch Table (VAT)"))
 def s7_monitor_watch_table(
     tags: List[Any],
     host: str = "127.0.0.1",
@@ -10574,7 +10598,7 @@ def s7_monitor_watch_table(
                 "latest": all_samples[-1] if all_samples else None,
                 "samples": all_samples,
             }
-            return json.dumps(res, indent=2)
+            return json.dumps(res, separators=(",", ":"))
 
         res = runtime_client.watch_monitor.snapshot(
             host=host,
@@ -10588,15 +10612,13 @@ def s7_monitor_watch_table(
             interval_ms=interval_ms,
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read CPU Status & SZL Diagnostics"))
 def s7_runtime_cpu_diagnostics(
     host: str = "127.0.0.1",
     port: int = 102,
@@ -10607,15 +10629,13 @@ def s7_runtime_cpu_diagnostics(
     try:
         res = runtime_client.read_cpu_diagnostics(host=host, port=port, rack=rack, slot=slot)
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Check Physical PLC Connection & Readiness"))
 def s7_plc_connection_check(
     host: str = "127.0.0.1",
     port: int = 102,
@@ -10633,11 +10653,10 @@ def s7_plc_connection_check(
             host=host, port=port, rack=rack, slot=slot, connection_type=connection_type
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
@@ -10682,7 +10701,7 @@ def s7_plc_diagnose_connectivity(
             verify_upload_channel=verify_upload_channel,
         )
         res["success"] = bool(res.get("read_ready"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
             {
@@ -10692,13 +10711,11 @@ def s7_plc_diagnose_connectivity(
                 "readiness_verdict": "BLOCKED",
                 "failure_category": FailureCategory.TRANSPORT_ERROR.value,
                 "error": str(exc),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="List Online PLC Blocks (S7comm TCP)"))
 def s7_runtime_list_online_blocks(
     host: str = "127.0.0.1",
     port: int = 102,
@@ -10718,11 +10735,10 @@ def s7_runtime_list_online_blocks(
             connection_type=connection_type,
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
@@ -10767,15 +10783,13 @@ def s7_collect_plc_data(
             include_raw_samples=include_raw_samples,
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Remote CPU RUN/STOP Control"))
 def s7_runtime_cpu_control(
     action: str,
     host: str = "127.0.0.1",
@@ -10801,15 +10815,65 @@ def s7_runtime_cpu_control(
             status=res.get("status", "SUCCESS" if res["success"] else "FAILED"),
             failure_category=res.get("failure_category"),
         )
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Deploy Program/Blocks Directly to Physical PLC"))
+def _read_db_bytes_helper(
+    host: str,
+    port: int,
+    rack: int,
+    slot: int,
+    db_number: int,
+    length: int,
+    start: int = 0,
+    connection_type: str = "AUTO",
+) -> bytes:
+    """Internal helper to read raw bytes from an online DB (TCP or VirtualS7PLC)."""
+    if (host or "").strip().lower() == "virtual":
+        return VIRTUAL_PLC.read_bytes(0x84, int(db_number), int(start), int(length))
+    return runtime_client.pool.read_raw_db_bytes(
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        db_number=int(db_number),
+        length=int(length),
+        start=int(start),
+        connection_type=connection_type,
+    )
+
+
+def _write_db_bytes_helper(
+    host: str,
+    port: int,
+    rack: int,
+    slot: int,
+    db_number: int,
+    raw_bytes: bytes,
+    start: int = 0,
+    connection_type: str = "AUTO",
+) -> Dict[str, Any]:
+    """Internal helper to write raw bytes into an online DB (TCP or VirtualS7PLC)."""
+    if (host or "").strip().lower() == "virtual":
+        VIRTUAL_PLC.write_bytes(0x84, int(db_number), int(start), bytes(raw_bytes))
+        return {"ok": True, "db_number": int(db_number), "bytes_written": len(raw_bytes)}
+    return runtime_client.pool.write_raw_db_bytes(
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        db_number=int(db_number),
+        payload=bytes(raw_bytes),
+        start=int(start),
+        connection_type=connection_type,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Transactional Deploy to Physical PLC (FAT Gate, DB Preserve & Auto-Rollback)"))
 def s7_plc_deploy_program(
     host: str = "127.0.0.1",
     port: int = 102,
@@ -10824,35 +10888,40 @@ def s7_plc_deploy_program(
     source_code: Optional[str] = None,
     db_number: Optional[int] = None,
     db_fields: Optional[List[Dict[str, Any]]] = None,
+    old_db_fields: Optional[List[Dict[str, Any]]] = None,
+    old_db_source: Optional[str] = None,
     db_byte_size: Optional[int] = None,
+    transport: str = "tcp",
     compile_via_step7: bool = True,
+    require_fat_pass: bool = True,
+    project_fingerprint: Optional[str] = None,
+    preserve_db_actual_values: bool = True,
     backup_before_overwrite: bool = True,
     stop_cpu_for_download: bool = False,
     activate: bool = True,
     copy_ram_to_rom: bool = False,
     verify_online: bool = True,
     preflight_check: bool = True,
+    enable_watchdog: bool = True,
+    auto_rollback_on_fault: bool = True,
+    watchdog_samples: int = 3,
+    watchdog_interval_s: float = 0.1,
     connection_type: str = "AUTO",
     timeout_s: float = 20.0,
     confirm_live_write: bool = False,
+    approval_ticket: Optional[str] = None,
+    change_request_id: Optional[str] = None,
 ) -> str:
     """
-    Directly deploys/downloads compiled MC7 program blocks (OB/FC/FB/DB/SDB) to a physical Siemens S7-300/S7-400 PLC
-    over Ethernet/PROFINET S7comm ISO-on-TCP port 102 (0x1A -> 0x1B -> 0x1C -> 0x28 _INSE -> optional 0x28 _MODU),
-    working cross-platform without requiring SIMATIC Manager S7ONLINE COM download!
-
-    Accepted input sources (supply any one):
-      1. `project_path` or `project_name` (+ optional `blocks` filter): extracts authentic Siemens-compiled MC7 blocks
-         from STEP 7 Classic `.s7p` (`ombstx/offline/*/SUBBLK.DBF` + `SUBBLK.DBT`).
-      2. `mc7_file_path` or `mc7_hex`: deploys raw `.mc7` binary block image(s) directly.
-      3. `db_number` + `db_fields` / `db_byte_size` (or `DATA_BLOCK` in `source_code`): compiles a 100% authentic
-         Siemens Global Data Block (DB) MC7 binary in pure Python and deploys directly.
-      4. `source_code` (AWL/LAD/FBD/SCL) + `block_name`: on `host='virtual'`, loads into VirtualS7PLC; on Windows
-         with STEP 7 Classic (`compile_via_step7=True`), imports & compiles via STEP 7 COM into the project's offline
-         database, extracts authentic MC7 from `SUBBLK.DBF`/`SUBBLK.DBT`, and downloads over TCP port 102!
-
-    Safety: Requires `--mode full` + `S7_WRITES_ENABLED=true` + `confirm_live_write=True`. Automatically backs up
-    existing online PLC blocks to `~/Documents/Codex-Simatic7/Backups/` before overwriting (`backup_before_overwrite=True`).
+    Transactional physical Siemens S7-300/S7-400 PLC commissioning & deployment pipeline:
+      1. Enforces dual write guardrails (`--mode full` + `S7_WRITES_ENABLED=true` + `confirm_live_write=True`).
+      2. Enforces Mandatory SHA-256 FAT Pass Gate (`require_fat_pass=True`) matching the exact blocks being deployed.
+      3. Runs 7-stage pre-upload connectivity diagnostics (`preflight_check=True`).
+      4. Snapshots & archives pre-deploy online MC7 blocks + live DB actual values in a persistent rollback transaction.
+      5. Preserves/migrates live online DB actual values into updated DB payloads (`preserve_db_actual_values=True`).
+      6. Transfers blocks in strict dependency order (SDB -> DB -> FC -> FB -> OB) over S7comm TCP (or STEP 7 COM).
+      7. Runs post-deploy CPU mode + SZL 0x00A0 diagnostic buffer health watchdog (`enable_watchdog=True`).
+      8. Automatically rolls back backed-up MC7 blocks & live DB actual values if CPU hits STOP/SF (`auto_rollback_on_fault=True`).
     """
     denied = _check_access_mode("s7_plc_deploy_program", AccessMode.FULL)
     if denied:
@@ -10869,14 +10938,49 @@ def s7_plc_deploy_program(
                     "(2) environment variable S7_WRITES_ENABLED=true, and "
                     "(3) confirm_live_write=True."
                 ),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
 
     t0 = time.perf_counter()
     h_low = host.strip().lower()
+    tr_mode = (transport or "tcp").strip().lower()
+
+    # Optional COM transport delegation (still gated by FAT gate below when require_fat_pass=True)
+    if tr_mode == "com":
+        if require_fat_pass:
+            eff_fp = project_fingerprint or (
+                _VERIFICATION_STUDIO_SESSION.project_fingerprint if _VERIFICATION_STUDIO_SESSION is not None else ""
+            )
+            gate = FAT_GATE_LEDGER.verify_gate(eff_fp) if eff_fp else {
+                "allowed": False,
+                "reason": "missing_fat_certificate",
+                "message": "No FAT certificate fingerprint provided for COM download. Pass s7_verify_run_fat first.",
+            }
+            if not gate.get("allowed"):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "FAT_GATE_BLOCKED",
+                        "failure_category": FailureCategory.FAT_GATE_FAILED.value,
+                        "fat_gate": gate,
+                        "error": gate.get("message"),
+                    }, separators=(",", ":"),
+                )
+        return s7_com_download_blocks(
+            blocks=blocks,
+            project_name=project_name,
+            project_path=project_path,
+            confirm_live_write=confirm_live_write,
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            fallback_to_tcp=False,
+        )
+
     blocks_to_deploy: Dict[str, bytes] = {}
     source_origin = "unknown"
+    db_deploy_meta: Dict[int, Dict[str, Any]] = {}
 
     try:
         # Source 1: Raw MC7 binary file or hex string
@@ -10888,8 +10992,7 @@ def s7_plc_deploy_program(
                         "success": False,
                         "failure_category": FailureCategory.VALIDATION_ERROR.value,
                         "error": f"MC7 binary file not found: {fpath}",
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
             raw_mc7 = fpath.read_bytes()
             parsed = parse_mc7_block(raw_mc7)
@@ -10906,7 +11009,7 @@ def s7_plc_deploy_program(
             blocks_to_deploy[f"{bt}{bnum}"] = raw_mc7
             source_origin = "mc7_hex"
 
-        # Source 2: Pure-Python Global Data Block (DB) compilation (fields, byte_size, or DATA_BLOCK source)
+        # Source 2: Pure-Python Global Data Block (DB) compilation
         elif db_number is not None or db_fields is not None or (
             source_code and re.search(r"\bDATA_BLOCK\s+DB\s*\d+", source_code, re.IGNORECASE)
         ):
@@ -10922,6 +11025,13 @@ def s7_plc_deploy_program(
                 db_source=source_code,
             )
             blocks_to_deploy[db_meta["block_name"]] = raw_db
+            db_deploy_meta[int(db_meta["block_number"])] = {
+                "fields": db_fields,
+                "source_code": source_code,
+                "old_fields": old_db_fields,
+                "old_source": old_db_source,
+                "byte_size": int(db_meta.get("data_length_bytes", 0)),
+            }
             source_origin = "pure_python_db_mc7"
 
         # Source 3: Raw AWL/LAD/FBD/SCL logic source code
@@ -10937,10 +11047,8 @@ def s7_plc_deploy_program(
                         "source_origin": "source_code_virtual",
                         "deployed_blocks": [loaded],
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
-            # On Windows with STEP 7 Classic installed, compile via COM first then extract authentic MC7!
             compiled_dir: Optional[Path] = None
             if compile_via_step7 and sys.platform == "win32":
                 src_name = (block_name or "MCP_DEPLOY").strip().upper()
@@ -10958,8 +11066,7 @@ def s7_plc_deploy_program(
                             "failure_category": FailureCategory.COMPILE_FAILED.value,
                             "error": f"STEP 7 COM compilation failed before TCP deployment: {c_msg}",
                             "details": c_meta,
-                        },
-                        indent=2,
+                        }, separators=(",", ":"),
                     )
                 if project_path:
                     compiled_dir = Path(project_path).expanduser()
@@ -10980,22 +11087,15 @@ def s7_plc_deploy_program(
                         "failure_category": FailureCategory.COMPILE_FAILED.value,
                         "error": (
                             "Deploying raw AWL/LAD/FBD/SCL logic source to a physical S7-300/400 PLC requires "
-                            "authentic Siemens MC7 machine code. Provide either: "
-                            "(1) `project_path` pointing to a STEP 7 Classic `.s7p` project folder with compiled blocks (`SUBBLK.DBF`/`SUBBLK.DBT`), "
-                            "(2) `mc7_file_path` or `mc7_hex` containing a compiled MC7 block binary, "
-                            "(3) run on Windows with STEP 7 Classic installed so `compile_via_step7=True` compiles it automatically, "
-                            "or (4) pass a `DATA_BLOCK` / `db_fields` to compile & deploy a Global Data Block directly in pure Python."
+                            "authentic Siemens MC7 machine code. Provide `project_path` (.s7p), `mc7_file_path`/`mc7_hex`, "
+                            "compile on Windows with STEP 7 Classic, or pass a Global `DATA_BLOCK`/`db_fields`."
                         ),
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
 
-        # Source 4: STEP 7 Classic offline project (.s7p / project_path / project_name -> SUBBLK.DBF + SUBBLK.DBT)
+        # Source 4: STEP 7 Classic offline project (.s7p / project_path / project_name)
         elif project_path or project_name:
-            if project_path:
-                proj_target = Path(project_path).expanduser()
-            else:
-                proj_target = WORKSPACE_DIR / "Projects" / str(project_name)
+            proj_target = Path(project_path).expanduser() if project_path else (WORKSPACE_DIR / "Projects" / str(project_name))
             ext = extract_mc7_blocks_from_step7_project(proj_target, block_names=blocks or None)
             if not ext.get("blocks"):
                 return json.dumps(
@@ -11004,8 +11104,7 @@ def s7_plc_deploy_program(
                         "failure_category": FailureCategory.VALIDATION_ERROR.value,
                         "error": ext.get("error") or f"No matching compiled MC7 blocks found in {proj_target}.",
                         "missing_requested": ext.get("missing_requested", []),
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
             if ext.get("missing_requested"):
                 return json.dumps(
@@ -11014,8 +11113,7 @@ def s7_plc_deploy_program(
                         "failure_category": FailureCategory.VALIDATION_ERROR.value,
                         "error": f"Requested block(s) not found in compiled STEP 7 project: {ext['missing_requested']}",
                         "available_blocks": ext.get("block_names", []),
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
             blocks_to_deploy.update(ext["blocks"])
             source_origin = f"step7_offline_project:{proj_target}"
@@ -11025,14 +11123,204 @@ def s7_plc_deploy_program(
                     "success": False,
                     "failure_category": FailureCategory.VALIDATION_ERROR.value,
                     "error": (
-                        "Provide at least one deployment source: `project_path`/`project_name` (compiled .s7p project), "
+                        "Provide at least one deployment source: `project_path`/`project_name` (.s7p), "
                         "`mc7_file_path`/`mc7_hex`, `db_number`+`db_fields`/`db_byte_size`, or `source_code`."
                     ),
-                },
-                indent=2,
+                }, separators=(",", ":"),
             )
 
-        # Order blocks safely: SDB -> DB -> FC -> FB -> OB (so dependencies exist before OB1 executes them!)
+        # ---- GUARDRAIL 0A: Engineer-Owned Policy Locked Safety/F-Block Guard (NON-BYPASSABLE) ----
+        for bname in sorted(blocks_to_deploy.keys()):
+            blk_locked, blk_reason = SAFETY_GATE.policy.is_block_locked(bname)
+            if blk_locked:
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="safety_policy_block_locked",
+                    target=f"{host}:{port}:r{rack}s{slot}",
+                    success=False,
+                    status="SAFETY_POLICY_BLOCKED",
+                    failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                    details={"block": bname, "reason": blk_reason},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "SAFETY_POLICY_BLOCKED",
+                        "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                        "blocked_block": bname,
+                        "error": blk_reason,
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+
+        # ---- GUARDRAIL 0B: Out-of-Band Cryptographic Human Approval Ticket Verification ----
+        deploy_fingerprint = project_fingerprint or compute_project_fingerprint(mc7_blocks=blocks_to_deploy)
+        target_id = f"{host.strip().lower()}:{int(port)}:r{int(rack)}s{int(slot)}"
+        block_sha_map = {k: hashlib.sha256(bytes(v)).hexdigest() for k, v in blocks_to_deploy.items()}
+        req_human, req_reason = SAFETY_GATE.policy.requires_human_approval(host=host, port=port, rack=rack, slot=slot)
+        approval_verified: Optional[Dict[str, Any]] = None
+        if req_human or approval_ticket:
+            if not approval_ticket:
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="human_approval_required",
+                    target=target_id,
+                    content_hash=deploy_fingerprint,
+                    success=False,
+                    status="HUMAN_APPROVAL_REQUIRED",
+                    failure_category=FailureCategory.APPROVAL_REQUIRED.value,
+                    details={"reason": req_reason, "change_request_id": change_request_id},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "HUMAN_APPROVAL_REQUIRED",
+                        "failure_category": FailureCategory.APPROVAL_REQUIRED.value,
+                        "target": target_id,
+                        "project_fingerprint": deploy_fingerprint,
+                        "error": (
+                            f"{req_reason} Run s7_safety_evaluate_change to generate a Human Review Dossier, "
+                            "have a Senior PLC Engineer sign out-of-band via `approve-change`, and pass `approval_ticket`."
+                        ),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+            # Pre-verify cryptographic signature/expiry/target/fingerprint/revocation before checking live PLC interlocks
+            approval_verified = SAFETY_GATE.ticket_manager.verify_and_consume(
+                approval_ticket,
+                expected_target=target_id,
+                expected_fingerprint=deploy_fingerprint,
+                expected_block_hashes=block_sha_map,
+                expected_scope="deploy",
+                consume=False,
+            )
+            if not approval_verified.get("allowed"):
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="human_approval_rejected",
+                    target=target_id,
+                    content_hash=deploy_fingerprint,
+                    success=False,
+                    status="APPROVAL_INVALID",
+                    failure_category=FailureCategory.APPROVAL_INVALID.value,
+                    details={"reason": approval_verified.get("reason")},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "APPROVAL_INVALID",
+                        "failure_category": FailureCategory.APPROVAL_INVALID.value,
+                        "target": target_id,
+                        "project_fingerprint": deploy_fingerprint,
+                        "approval_check": approval_verified,
+                        "error": approval_verified.get("message"),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+
+        # ---- GUARDRAIL 0C: Live Machine-Safe-State Tag Interlock (Fail-Closed Before Any Byte Sent) ----
+        safe_interlocks_cfg = SAFETY_GATE.policy.safe_state_interlocks_for(host=host, port=port, rack=rack, slot=slot)
+        safe_interlock_report: Optional[Dict[str, Any]] = None
+        if safe_interlocks_cfg and h_low != "virtual":
+            def _read_interlock_tag(addr: str, dtype: Optional[str]) -> Dict[str, Any]:
+                return runtime_client.read_memory(
+                    address_or_symbol=addr,
+                    data_type=dtype,
+                    host=host,
+                    port=port,
+                    rack=rack,
+                    slot=slot,
+                )
+            safe_interlock_report = evaluate_safe_state_interlocks(safe_interlocks_cfg, _read_interlock_tag)
+            if not safe_interlock_report.get("allowed"):
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="safe_state_interlock_blocked",
+                    target=target_id,
+                    content_hash=deploy_fingerprint,
+                    success=False,
+                    status="SAFE_STATE_INTERLOCK_BLOCKED",
+                    failure_category=FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                    details={"failed_interlocks": safe_interlock_report.get("failed_interlocks")},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "SAFE_STATE_INTERLOCK_BLOCKED",
+                        "failure_category": FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                        "target": target_id,
+                        "safe_state_interlocks": safe_interlock_report,
+                        "error": (
+                            "Physical PLC is NOT in a safe commissioning state. "
+                            "One or more live machine-safe-state interlock tags failed; download aborted before any write."
+                        ),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+
+        # ---- GUARDRAIL 1: Mandatory SHA-256 FAT Pass Gate ----
+        fat_gate_report: Optional[Dict[str, Any]] = None
+        if require_fat_pass and h_low != "virtual":
+            fat_gate_report = FAT_GATE_LEDGER.verify_gate(deploy_fingerprint)
+            if not fat_gate_report.get("allowed"):
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="fat_gate_blocked",
+                    target=f"{host}:{port}",
+                    content_hash=deploy_fingerprint,
+                    success=False,
+                    status="FAT_GATE_BLOCKED",
+                    failure_category=FailureCategory.FAT_GATE_FAILED.value,
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "FAT_GATE_BLOCKED",
+                        "failure_category": FailureCategory.FAT_GATE_FAILED.value,
+                        "project_fingerprint": deploy_fingerprint,
+                        "fat_gate": fat_gate_report,
+                        "error": fat_gate_report.get("message"),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+
+        # Atomically consume single-use human Approval Ticket right before executing live transfer
+        if approval_ticket and approval_verified and approval_verified.get("allowed"):
+            consumed_res = SAFETY_GATE.ticket_manager.verify_and_consume(
+                approval_ticket,
+                expected_target=target_id,
+                expected_fingerprint=deploy_fingerprint,
+                expected_block_hashes=block_sha_map,
+                expected_scope="deploy",
+                consume=True,
+            )
+            if not consumed_res.get("allowed"):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "APPROVAL_INVALID",
+                        "failure_category": FailureCategory.APPROVAL_INVALID.value,
+                        "error": consumed_res.get("message"),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+            approval_verified = consumed_res
+            AUDIT_LOGGER.record(
+                tool="s7_plc_deploy_program",
+                action="human_approval_consumed",
+                target=target_id,
+                content_hash=deploy_fingerprint,
+                actor=str(consumed_res.get("approver_id") or ""),
+                success=True,
+                status="AUTHORIZED",
+                details={
+                    "ticket_id": consumed_res.get("ticket_id"),
+                    "change_request_id": consumed_res.get("change_request_id"),
+                    "reason": consumed_res.get("reason"),
+                },
+            )
+
+        # Order blocks safely: SDB -> DB -> SFC -> FC -> SFB -> FB -> OB
         type_priority = {"SDB": 0, "DB": 1, "SFC": 2, "FC": 3, "SFB": 4, "FB": 5, "OB": 6}
         ordered_items = sorted(
             blocks_to_deploy.items(),
@@ -11042,7 +11330,7 @@ def s7_plc_deploy_program(
             ),
         )
 
-        # Optional Step 0: Fast pre-upload connectivity & S7comm diagnostic gate
+        # Step 0: Pre-upload connectivity diagnostic gate
         preflight_diag: Optional[Dict[str, Any]] = None
         effective_conn_type = connection_type
         if preflight_check and h_low != "virtual":
@@ -11078,16 +11366,49 @@ def s7_plc_deploy_program(
                         "error": reason,
                         "preflight_diagnostics": preflight_diag,
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    },
-                    indent=2,
+                    }, separators=(",", ":"),
                 )
             if preflight_diag.get("selected_connection_type"):
                 effective_conn_type = str(preflight_diag["selected_connection_type"])
 
-        # Optional Step A: Backup existing online blocks before overwriting
+        # Step A: Open Rollback Transaction, capture pre-deploy CPU/SZL baseline, back up online blocks & live DBs
+        tx_id, tx_dir = DEPLOY_TX_MANAGER.create_transaction(
+            host=host,
+            rack=rack,
+            slot=slot,
+            project_fingerprint=deploy_fingerprint,
+        )
+        _, tx_manifest = DEPLOY_TX_MANAGER.load_manifest(tx_id)
+        tx_manifest = tx_manifest or {"transaction_id": tx_id}
+
+        pre_diag = {}
+        pre_cpu_mode = "UNKNOWN"
+        pre_diag_events: List[Any] = []
+        if h_low != "virtual":
+            try:
+                pre_diag = runtime_client.read_cpu_diagnostics(
+                    host=host, port=port, rack=rack, slot=slot, connection_type=effective_conn_type
+                )
+                pre_cpu_mode = str(pre_diag.get("cpu_mode") or "UNKNOWN")
+                pre_diag_events = list(pre_diag.get("diagnostic_buffer") or [])
+            except Exception:
+                pass
+        tx_manifest["pre_cpu_mode"] = pre_cpu_mode
+
         backups: Dict[str, Any] = {}
-        if backup_before_overwrite:
-            for b_key, _ in ordered_items:
+        backed_up_keys: List[str] = []
+        newly_added_keys: List[str] = []
+        db_migrations: Dict[str, Any] = {}
+        db_snapshot_nums: List[int] = []
+        final_ordered_items: List[Tuple[str, bytes]] = []
+
+        for b_key, raw_bytes in ordered_items:
+            bt, bnum = parse_block_identifier(b_key)
+            eff_bytes = raw_bytes
+
+            # Upload pre-deploy online block into transaction archive
+            existing_online_raw: Optional[bytes] = None
+            if backup_before_overwrite or auto_rollback_on_fault or (bt == "DB" and preserve_db_actual_values):
                 try:
                     up = runtime_client.upload_block(
                         block_name=b_key,
@@ -11100,18 +11421,108 @@ def s7_plc_deploy_program(
                         connection_type=effective_conn_type,
                     )
                     if up.get("ok"):
+                        bfile = up.get("backup_file")
+                        if bfile and Path(bfile).is_file():
+                            existing_online_raw = Path(bfile).read_bytes()
+                            DEPLOY_TX_MANAGER.save_block_backup(tx_dir, b_key, existing_online_raw)
+                        backed_up_keys.append(b_key)
                         backups[b_key] = {
                             "backed_up": True,
-                            "backup_file": up.get("backup_file"),
+                            "backup_file": bfile,
                             "sha256": up.get("sha256"),
                             "byte_length": up.get("byte_length"),
                         }
                     else:
+                        newly_added_keys.append(b_key)
                         backups[b_key] = {"backed_up": False, "reason": up.get("error", "not_present_online")}
                 except Exception as up_exc:
+                    newly_added_keys.append(b_key)
                     backups[b_key] = {"backed_up": False, "reason": str(up_exc)}
 
-        # Optional Step B: Stop CPU before transfer if requested
+            # ---- GUARDRAIL 2: Snapshot & Preserve Live DB Actual Values ----
+            if bt == "DB" and preserve_db_actual_values and h_low != "virtual":
+                try:
+                    old_data_len = 0
+                    live_bytes = b""
+                    if existing_online_raw is not None:
+                        parsed_old = parse_mc7_block(existing_online_raw)
+                        old_data_len = int(parsed_old.get("mc7_size", 0))
+                        if old_data_len > 0:
+                            live_bytes = existing_online_raw[36 : 36 + old_data_len]
+                    elif bnum in db_deploy_meta and (db_deploy_meta[bnum].get("old_fields") or db_deploy_meta[bnum].get("old_source")):
+                        _, old_meta_tmp = build_db_mc7_block(
+                            db_number=bnum,
+                            fields=db_deploy_meta[bnum].get("old_fields"),
+                            db_source=db_deploy_meta[bnum].get("old_source"),
+                        )
+                        old_data_len = int(old_meta_tmp.get("data_length_bytes", 0))
+                    if old_data_len > 0:
+                        try:
+                            live_read = _read_db_bytes_helper(
+                                host=host,
+                                port=port,
+                                rack=rack,
+                                slot=slot,
+                                db_number=bnum,
+                                length=old_data_len,
+                                start=0,
+                                connection_type=effective_conn_type,
+                            )
+                            if isinstance(live_read, (bytes, bytearray)) and len(live_read) == old_data_len:
+                                live_bytes = bytes(live_read)
+                        except Exception:
+                            pass
+                    if live_bytes:
+                        DEPLOY_TX_MANAGER.save_db_snapshot(
+                            tx_dir,
+                            bnum,
+                            live_bytes,
+                            meta={"db_number": bnum, "byte_length": len(live_bytes)},
+                        )
+                        db_snapshot_nums.append(bnum)
+
+                        meta_info = db_deploy_meta.get(bnum)
+                        if meta_info and (meta_info.get("fields") or meta_info.get("source_code")):
+                            mig = migrate_db_actual_values(
+                                db_number=bnum,
+                                online_raw_bytes=live_bytes,
+                                new_fields=meta_info.get("fields"),
+                                new_db_source=meta_info.get("source_code"),
+                                old_fields=meta_info.get("old_fields"),
+                                old_db_source=meta_info.get("old_source"),
+                            )
+                            eff_bytes = mig["merged_mc7_bytes"]
+                            db_migrations[b_key] = {
+                                "preserved_count": mig["preserved_count"],
+                                "added_count": mig["added_count"],
+                                "type_changed_count": mig["type_changed_count"],
+                                "removed_count": mig["removed_count"],
+                                "preserved_fields": mig["preserved_fields"],
+                                "added_fields": mig["added_fields"],
+                                "type_changed_fields": mig["type_changed_fields"],
+                                "removed_fields": mig["removed_fields"],
+                            }
+                        else:
+                            parsed_new = parse_mc7_block(eff_bytes)
+                            new_data_len = int(parsed_new.get("mc7_size", 0))
+                            if new_data_len > 0 and len(live_bytes) == new_data_len:
+                                from simatic_s7_mcp.s7_mc7 import build_mc7_block
+                                eff_bytes = build_mc7_block("DB", bnum, live_bytes, language="DB")
+                                db_migrations[b_key] = {
+                                    "mode": "byte_exact_preservation",
+                                    "preserved_bytes": len(live_bytes),
+                                }
+                except Exception as mig_exc:
+                    db_migrations[b_key] = {"warning": f"DB preservation skipped: {mig_exc}"}
+
+            final_ordered_items.append((b_key, eff_bytes))
+
+        tx_manifest["backed_up_blocks"] = backed_up_keys
+        tx_manifest["newly_added_blocks"] = newly_added_keys
+        tx_manifest["db_snapshots"] = db_snapshot_nums
+        DEPLOY_TX_MANAGER.save_manifest(tx_dir, tx_manifest)
+
+        # Step B: Optional CPU STOP
         cpu_stopped = False
         cpu_restarted = False
         if stop_cpu_for_download:
@@ -11129,7 +11540,7 @@ def s7_plc_deploy_program(
         # Step C: Transfer & activate every block over S7comm ISO-on-TCP
         deployed_results: List[Dict[str, Any]] = []
         failed_results: List[Dict[str, Any]] = []
-        for b_key, raw_bytes in ordered_items:
+        for b_key, raw_bytes in final_ordered_items:
             bt, bnum = parse_block_identifier(b_key)
             try:
                 dl = runtime_client.download_block(
@@ -11153,20 +11564,7 @@ def s7_plc_deploy_program(
             except Exception as dl_exc:
                 failed_results.append({"block_name": b_key, "error": str(dl_exc)})
 
-        # Optional Step D: Copy RAM to ROM (_MODU) once after all blocks activated
-        rom_result: Optional[Dict[str, Any]] = None
-        if copy_ram_to_rom and deployed_results and not failed_results:
-            rom_result = runtime_client.copy_ram_to_rom(
-                host=host,
-                port=port,
-                rack=rack,
-                slot=slot,
-                timeout_s=max(timeout_s, 30.0),
-                connection_type=effective_conn_type,
-                confirm_live_write=confirm_live_write,
-            )
-
-        # Optional Step E: Restart CPU if we stopped it
+        # Step D: Restart CPU if we stopped it
         if cpu_stopped and not failed_results:
             run_res = runtime_client.cpu_control(
                 action="RUN",
@@ -11179,7 +11577,106 @@ def s7_plc_deploy_program(
             )
             cpu_restarted = bool(run_res.get("ok"))
 
-        # Optional Step F: Online verification (block inventory + SZL CPU mode)
+        # ---- GUARDRAIL 3: Post-Deploy Health Watchdog & Auto-Rollback on STOP/SF ----
+        watchdog_report: Optional[Dict[str, Any]] = None
+        rollback_report: Optional[Dict[str, Any]] = None
+        if enable_watchdog and deployed_results and h_low != "virtual":
+            watchdog_report = DEPLOY_TX_MANAGER.run_watchdog(
+                read_diag_fn=lambda: runtime_client.read_cpu_diagnostics(
+                    host=host, port=port, rack=rack, slot=slot, connection_type=effective_conn_type
+                ),
+                pre_cpu_mode=pre_cpu_mode,
+                pre_diag_events=pre_diag_events,
+                samples=max(1, int(watchdog_samples)),
+                interval_sec=max(0.0, float(watchdog_interval_s)),
+            )
+            if watchdog_report.get("rollback_required") and auto_rollback_on_fault:
+                rollback_report = DEPLOY_TX_MANAGER.execute_rollback(
+                    tx_id=tx_id,
+                    download_block_fn=lambda b_raw: runtime_client.download_block(
+                        block_bytes=b_raw,
+                        host=host,
+                        port=port,
+                        rack=rack,
+                        slot=slot,
+                        activate=True,
+                        copy_ram_to_rom=False,
+                        timeout_s=timeout_s,
+                        connection_type=effective_conn_type,
+                        confirm_live_write=confirm_live_write,
+                    ),
+                    delete_block_fn=lambda bt_s, bn_i: runtime_client.delete_block(
+                        block_name=f"{bt_s}{bn_i}",
+                        host=host,
+                        port=port,
+                        rack=rack,
+                        slot=slot,
+                        backup_before_delete=False,
+                        timeout_s=timeout_s,
+                        connection_type=effective_conn_type,
+                        confirm_live_write=confirm_live_write,
+                    ),
+                    write_db_bytes_fn=lambda db_n, raw_b: _write_db_bytes_helper(
+                        host=host,
+                        port=port,
+                        rack=rack,
+                        slot=slot,
+                        db_number=db_n,
+                        raw_bytes=raw_b,
+                        connection_type=effective_conn_type,
+                    ),
+                    cpu_control_fn=lambda act_s: runtime_client.cpu_control(
+                        action=act_s.upper(),
+                        host=host,
+                        port=port,
+                        rack=rack,
+                        slot=slot,
+                        confirm_live_write=confirm_live_write,
+                        connection_type=effective_conn_type,
+                    ),
+                )
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_deploy_program",
+                    action="auto_rollback_triggered",
+                    target=f"{host}:{port}/{tx_id}",
+                    success=False,
+                    status="ROLLED_BACK_ON_FAULT",
+                    failure_category=FailureCategory.ROLLBACK_TRIGGERED.value,
+                    details={"triggers": watchdog_report.get("triggers")},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "ROLLED_BACK_ON_FAULT",
+                        "failure_category": FailureCategory.ROLLBACK_TRIGGERED.value,
+                        "transaction_id": tx_id,
+                        "host": host,
+                        "port": port,
+                        "project_fingerprint": deploy_fingerprint,
+                        "watchdog_report": watchdog_report,
+                        "rollback_report": rollback_report,
+                        "error": (
+                            "Post-deploy health watchdog detected CPU STOP/SF or fatal diagnostic event; "
+                            f"automatic rollback executed for transaction {tx_id}."
+                        ),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"),
+                )
+
+        # Optional Step E: Copy RAM to ROM (_MODU) only after watchdog confirms healthy CPU!
+        rom_result: Optional[Dict[str, Any]] = None
+        if copy_ram_to_rom and deployed_results and not failed_results:
+            rom_result = runtime_client.copy_ram_to_rom(
+                host=host,
+                port=port,
+                rack=rack,
+                slot=slot,
+                timeout_s=max(timeout_s, 30.0),
+                connection_type=effective_conn_type,
+                confirm_live_write=confirm_live_write,
+            )
+
+        # Optional Step F: Online verification
         online_verification: Optional[Dict[str, Any]] = None
         if verify_online and deployed_results:
             try:
@@ -11203,35 +11700,53 @@ def s7_plc_deploy_program(
             except Exception as ver_exc:
                 online_verification = {"ok": False, "error": str(ver_exc)}
 
-        overall_ok = bool(deployed_results) and not failed_results and (rom_result is None or bool(rom_result.get("ok")))
+        overall_ok = (
+            bool(deployed_results)
+            and not failed_results
+            and (rom_result is None or bool(rom_result.get("ok")))
+            and (watchdog_report is None or bool(watchdog_report.get("healthy")))
+        )
+        tx_manifest["status"] = "COMMITTED" if overall_ok else "FAILED"
+        tx_manifest["deployed_blocks"] = [d["block_name"] for d in deployed_results]
+        tx_manifest["db_migrations"] = db_migrations
+        DEPLOY_TX_MANAGER.save_manifest(tx_dir, tx_manifest)
+
         AUDIT_LOGGER.record(
             tool="s7_plc_deploy_program",
             action="deploy_mc7_blocks",
-            target=f"{host}:{port}/{','.join(k for k, _ in ordered_items)}",
+            target=f"{host}:{port}/{','.join(k for k, _ in final_ordered_items)}",
+            content_hash=deploy_fingerprint,
             success=overall_ok,
-            status="SUCCESS" if overall_ok else "FAILED",
+            status="COMMITTED" if overall_ok else "FAILED",
         )
         return json.dumps(
             {
                 "success": overall_ok,
+                "status": "COMMITTED" if overall_ok else "FAILED",
+                "transaction_id": tx_id,
                 "transport": "virtual_s7_plc" if h_low == "virtual" else "s7comm_iso_tcp",
                 "host": host,
                 "port": port,
                 "rack": rack,
                 "slot": slot,
                 "source_origin": source_origin,
+                "project_fingerprint": deploy_fingerprint,
+                "human_approval": approval_verified,
+                "safe_state_interlocks": safe_interlock_report,
+                "fat_gate": fat_gate_report,
                 "preflight_diagnostics": preflight_diag,
                 "deployed_count": len(deployed_results),
                 "deployed_blocks": deployed_results,
                 "failed_blocks": failed_results,
+                "db_actual_value_migrations": db_migrations,
                 "pre_overwrite_backups": backups if backup_before_overwrite else {},
+                "watchdog_report": watchdog_report,
                 "cpu_stopped_for_download": cpu_stopped,
                 "cpu_restarted": cpu_restarted,
                 "copy_ram_to_rom": rom_result,
                 "online_verification": online_verification,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            },
-            indent=2,
+            }, separators=(",", ":"),
         )
     except Exception as exc:
         AUDIT_LOGGER.record(
@@ -11243,12 +11758,10 @@ def s7_plc_deploy_program(
             failure_category=FailureCategory.TRANSPORT_ERROR.value,
         )
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Upload Block from Physical PLC"))
 def s7_plc_upload_block(
     block_name: str,
     host: str = "127.0.0.1",
@@ -11281,15 +11794,13 @@ def s7_plc_upload_block(
             connection_type=connection_type,
         )
         res["success"] = bool(res.get("ok"))
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Delete Block on Physical PLC"))
 def s7_plc_delete_block(
     block_name: str,
     host: str = "127.0.0.1",
@@ -11330,15 +11841,13 @@ def s7_plc_delete_block(
             status=res.get("status", "SUCCESS" if res["success"] else "FAILED"),
             failure_category=res.get("failure_category"),
         )
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
 
 
-@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=False, open_world=True, title="Copy PLC RAM to ROM"))
 def s7_plc_copy_ram_to_rom(
     host: str = "127.0.0.1",
     port: int = 102,
@@ -11375,12 +11884,1999 @@ def s7_plc_copy_ram_to_rom(
             status=res.get("status", "SUCCESS" if res["success"] else "FAILED"),
             failure_category=res.get("failure_category"),
         )
-        return json.dumps(res, indent=2)
+        return json.dumps(res, separators=(",", ":"))
     except Exception as exc:
         return json.dumps(
-            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)},
-            indent=2,
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
         )
+
+
+# ============================================================================
+# 8B. CONSOLIDATED & AUTONOMOUS END-TO-END MCP TOOLS (28 TOOLS -> 40 TOTAL)
+# ============================================================================
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Workspace, Controllers & Autonomous Gate Status"))
+def s7_workspace_status(
+    include_plc_types: bool = False,
+    include_controllers: bool = False,
+) -> str:
+    """
+    Unified environment & workspace inspector returning STEP 7 workspace status, active access mode,
+    loaded hardware stations, Virtual PLC state, FAT Verification Gate ledger count, recent deploy
+    rollback transactions, and optional supported PLC profiles or installed STEP 7 controllers.
+    """
+    base = json.loads(s7_get_status())
+    base["access_mode"] = ACTIVE_ACCESS_MODE.value
+    base["loaded_hw_stations"] = sorted(HW_STATIONS.keys())
+    base["virtual_plc"] = {
+        "cpu_mode": VIRTUAL_PLC.cpu_mode,
+        "blocks": sorted(VIRTUAL_PLC.blocks.keys()),
+        "scan_count": VIRTUAL_PLC.scan_count,
+        "clock_memory_byte": VIRTUAL_PLC.clock_memory_byte,
+    }
+    base["fat_gate_certificates"] = len(FAT_GATE_LEDGER.list_certificates())
+    base["rollback_transactions"] = len(DEPLOY_TX_MANAGER.list_transactions(limit=20))
+    if include_plc_types:
+        base["supported_plc_types"] = json.loads(s7_list_supported_plc_types())
+    if include_controllers:
+        base["detected_controllers"] = json.loads(s7_auto_detect_controllers())
+    return json.dumps(base, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Scaffold Autonomous STEP 7 Project & Mandatory OBs"))
+def s7_project_scaffold(
+    project_name: str,
+    action: str = "create",
+    plc_type: str = "S7-300",
+    cpu_mlfb: str = "6ES7 315-2EH14-0AB0",
+    station_name: str = "SIMATIC 300(1)",
+    project_path: Optional[str] = None,
+    modules: Optional[List[Dict[str, Any]]] = None,
+    clock_memory_byte: Optional[int] = 0,
+    retentive_mb_bytes: int = 16,
+    ob35_cycle_ms: int = 100,
+    cycle_monitor_ms: int = 150,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+    include_mandatory_obs: bool = True,
+    mandatory_obs: Optional[List[str]] = None,
+    create_via_com: bool = False,
+) -> str:
+    """
+    One-shot autonomous project scaffolder (or opener via `action='open'`):
+      1. Creates/opens the STEP 7 workspace project (and optionally Windows STEP 7 COM project).
+      2. Configures the hardware rack, CPU properties (clock byte, retentive memory, OB35 cycle), and modules.
+      3. Writes initial symbol table entries if provided.
+      4. Generates mandatory Siemens error/startup OB skeletons (`OB100`, `OB80`, `OB82`, `OB86`, `OB121`, `OB122`)
+         so the CPU never enters uncontrolled STOP on programming, I/O, or rack faults.
+    """
+    denied = _check_access_mode("s7_project_scaffold", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    act = (action or "create").strip().lower()
+    if act == "open":
+        return s7_open_project(project_path_or_name=project_path or project_name, launch_if_closed=False)
+
+    created = json.loads(
+        s7_create_project(
+            project_name=project_name,
+            plc_type=plc_type,
+            station_name=station_name,
+            project_path=project_path,
+            launch_if_closed=False,
+        )
+    )
+    com_res: Optional[Dict[str, Any]] = None
+    if create_via_com:
+        com_res = json.loads(
+            s7_com_create_project(
+                project_name=project_name,
+                project_path=project_path,
+                station_name=station_name,
+                station_type=plc_type,
+                create_station=True,
+            )
+        )
+
+    hw_modules = list(modules or [])
+    occupied_slots = {int(m.get("slot", -1)) for m in hw_modules}
+    if 1 not in occupied_slots and plc_type.upper().startswith("S7-300"):
+        hw_modules.insert(0, {"slot": 1, "module": "6ES7 307-1EA01-0AA0"})
+    if 2 not in occupied_slots:
+        hw_modules.insert(1 if len(hw_modules) > 0 else 0, {"slot": 2, "module": cpu_mlfb})
+
+    hw_res = json.loads(
+        s7_hw_configure_station(
+            station_name=station_name,
+            plc_family=plc_type,
+            modules=hw_modules,
+            cpu_properties={
+                "clock_memory_byte": clock_memory_byte,
+                "retentive_mb_bytes": retentive_mb_bytes,
+                "ob35_cycle_ms": ob35_cycle_ms,
+                "cycle_monitor_ms": cycle_monitor_ms,
+            },
+        )
+    )
+
+    sym_res: Optional[Dict[str, Any]] = None
+    if symbols:
+        sym_res = json.loads(s7_write_symbol_table(symbols=symbols, import_via_gui=False, plc_type=plc_type))
+
+    generated_obs: Dict[str, Any] = {}
+    if include_mandatory_obs:
+        ob_list = [str(o).strip().upper() for o in (mandatory_obs or list(MANDATORY_ERROR_AND_STARTUP_OBS.keys()))]
+        proj_dir = WORKSPACE_DIR / "Projects" / project_name / "Sources"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        for ob_name in ob_list:
+            src = generate_mandatory_ob_skeleton(ob_name)
+            fpath = proj_dir / f"{ob_name}.awl"
+            fpath.write_text(src, encoding="utf-8")
+            generated_obs[ob_name] = {"file_path": str(fpath)}
+
+    ok = bool(created.get("success", True)) and bool(hw_res.get("success", True))
+    compact_payload: Dict[str, Any] = {
+        "success": ok,
+        "project_name": project_name,
+        "station_name": station_name,
+        "cpu_mlfb": cpu_mlfb,
+        "project_dir": created.get("project_dir") or created.get("workspace_dir"),
+        "hardware_valid": bool(hw_res.get("success", True)),
+        "modules_count": len(hw_modules),
+        "symbols_count": len(symbols or []),
+        "generated_mandatory_obs": generated_obs,
+    }
+    if com_res is not None:
+        compact_payload["com_ok"] = bool(com_res.get("success", com_res.get("ok", True)))
+    if not ok:
+        compact_payload["project_error"] = created.get("error")
+        compact_payload["hardware_error"] = hw_res.get("error")
+    return _mcp_json(compact_payload, tool_name="s7_project_scaffold")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Browse STEP 7 Projects, Tree & Blocks"))
+def s7_project_browse(
+    action: str = "overview",
+    project_name: Optional[str] = None,
+    project_path: Optional[str] = None,
+    block_name: Optional[str] = None,
+) -> str:
+    """
+    Unified project and block container browser across offline workspaces and Windows STEP 7 COM:
+      - `action='overview'`: Inspect offline workspace blocks & metadata.
+      - `action='open_block'`: Inspect/open a specific block in the workspace.
+      - `action='list_com_projects'`: List projects registered in SIMATIC Manager via COM.
+      - `action='browse_com_tree'`: Walk SIMATIC Manager project -> station -> S7 Program tree.
+      - `action='list_com_blocks'`: List compiled/source blocks inside a SIMATIC Manager project.
+    """
+    act = (action or "overview").strip().lower()
+    if act == "open_block":
+        return s7_open_block(block_name=block_name or "OB1", project_name=project_name)
+    if act == "list_com_projects":
+        return s7_com_list_projects()
+    if act == "browse_com_tree":
+        return s7_com_browse_project_tree(project_name=project_name)
+    if act == "list_com_blocks":
+        return s7_com_list_blocks(project_name=project_name)
+    return s7_get_block_overview(project_path_or_name=project_path or project_name)
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Manage DIN-Rail & Distributed ET 200M Modules"))
+def s7_hw_manage_module(
+    action: str = "add",
+    station_name: str = "SIMATIC 300(1)",
+    slot: int = 4,
+    module: str = "",
+    plc_family: str = "S7-300",
+    rack: int = 0,
+    input_start: Optional[int] = None,
+    output_start: Optional[int] = None,
+    ip_address: Optional[str] = None,
+    subnet_mask: Optional[str] = None,
+    mpi_address: Optional[int] = None,
+    profibus_address: Optional[int] = None,
+    replace: bool = True,
+    bus_type: str = "PROFIBUS_DP",
+    distributed_station_name: Optional[str] = None,
+    interface_mlfb: str = "6ES7 153-1AA03-0XB0",
+    station_address: Optional[int] = None,
+    device_name: Optional[str] = None,
+) -> str:
+    """
+    Manage modules on a central rack (`action='add'` / `'remove'`) OR configure distributed
+    PROFIBUS DP / PROFINET IO ET 200M remote I/O stations (`action='add_distributed_station'` / `'add_distributed_module'`).
+    """
+    denied = _check_access_mode("s7_hw_manage_module", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    act = (action or "add").strip().lower()
+    if act == "remove":
+        return s7_hw_remove_module(slot=slot, station_name=station_name, rack=rack)
+    if act == "add":
+        return s7_hw_add_module(
+            slot=slot,
+            module=module,
+            station_name=station_name,
+            plc_family=plc_family,
+            rack=rack,
+            input_start=input_start,
+            output_start=output_start,
+            ip_address=ip_address,
+            subnet_mask=subnet_mask,
+            mpi_address=mpi_address,
+            profibus_address=profibus_address,
+            replace=replace,
+        )
+    st = HW_STATIONS.get(station_name)
+    if st is None:
+        return json.dumps(
+            {"success": False, "error": f"Station '{station_name}' not configured. Call s7_hw_configure_station first."}, separators=(",", ":"),
+        )
+    if act == "add_distributed_station":
+        bt_norm = "PROFINET" if "NET" in (bus_type or "").upper() else "PROFIBUS"
+        ok, ds_obj, err = st.add_distributed_station(
+            station_name=distributed_station_name or f"ET200M_{len(st.distributed_stations) + 1}",
+            bus_type=bt_norm,
+            interface_mlfb=interface_mlfb,
+            dp_address=station_address if bt_norm == "PROFIBUS" else profibus_address,
+            ip_address=ip_address,
+            device_name=device_name,
+        )
+        return json.dumps(
+            {
+                "success": bool(ok),
+                "error": err,
+                "distributed_station": ds_obj.to_dict() if ds_obj else None,
+                "station": st.to_dict(),
+            }, separators=(",", ":"),
+        )
+    if act == "add_distributed_module":
+        target_dist = distributed_station_name or (st.distributed_stations[0].station_name if st.distributed_stations else "")
+        ok, ms_obj, err = st.add_distributed_module(
+            station_name=target_dist,
+            slot=slot,
+            module=module,
+            input_start=input_start,
+            output_start=output_start,
+        )
+        return json.dumps(
+            {
+                "success": bool(ok),
+                "error": err,
+                "module": ms_obj.to_dict() if ms_obj else None,
+                "station": st.to_dict(),
+            }, separators=(",", ":"),
+        )
+    return json.dumps({"success": False, "error": f"Unsupported action '{action}'."}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate Hardware & Cross-Check Code-to-Hardware I/O Contract"))
+def s7_hw_validate_and_verify_io(
+    station_name: str = "SIMATIC 300(1)",
+    code_blocks: Optional[Dict[str, str]] = None,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+    check_workspace_sources: bool = False,
+    project_name: Optional[str] = None,
+) -> str:
+    """
+    Validates Siemens rack/slot/power/distributed-I/O hardware rules AND cross-checks every I/Q/PIW/PQW
+    operand in code blocks & symbols against the configured hardware address map, PII/PIQ boundaries,
+    analog word alignment, and CPU clock-memory byte conflicts.
+    """
+    hw_val = json.loads(s7_hw_validate_station(station_name=station_name))
+    st = HW_STATIONS.get(station_name)
+    if st is None:
+        return json.dumps(hw_val, separators=(",", ":"))
+
+    merged_blocks: Dict[str, str] = dict(code_blocks or {})
+    if check_workspace_sources:
+        proj = project_name or controller.project_name
+        if proj:
+            src_dir = WORKSPACE_DIR / "Projects" / proj / "Sources"
+            if src_dir.is_dir():
+                for fp in sorted(src_dir.glob("*")):
+                    if fp.suffix.lower() in (".awl", ".scl", ".gr7", ".stl"):
+                        merged_blocks.setdefault(fp.stem.upper(), fp.read_text(encoding="utf-8", errors="replace"))
+
+    io_contract: Optional[Dict[str, Any]] = None
+    if merged_blocks or symbols:
+        io_contract = st.verify_io_contract(code_blocks=merged_blocks, symbols=symbols)
+
+    hw_ok = bool(hw_val.get("success", hw_val.get("valid", False))) and bool(
+        (hw_val.get("validation") or {}).get("valid", True)
+    )
+    overall_ok = hw_ok and (
+        io_contract is None or bool(io_contract.get("valid", io_contract.get("ok", False)))
+    )
+    return json.dumps(
+        {
+            "success": overall_ok,
+            "failure_category": None if overall_ok else FailureCategory.IO_CONTRACT_ERROR.value,
+            "station_name": station_name,
+            "hardware_validation": hw_val,
+            "io_contract": io_contract,
+        }, separators=(",", ":"),
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Export or Import Station .cfg"))
+def s7_hw_cfg_io(
+    action: str = "export",
+    station_name: str = "SIMATIC 300(1)",
+    output_path: Optional[str] = None,
+    cfg_path: Optional[str] = None,
+    cfg_text: Optional[str] = None,
+    project_name: Optional[str] = None,
+    from_com_project: bool = False,
+    push_to_com: bool = False,
+) -> str:
+    """Round-trip Siemens HW Config `.cfg` station files (`action='export'` or `action='import'`)."""
+    act = (action or "export").strip().lower()
+    if act == "import":
+        denied = _check_access_mode("s7_hw_cfg_io", AccessMode.READ_WRITE)
+        if denied:
+            return denied
+        return s7_hw_import_cfg(
+            cfg_path=cfg_path,
+            cfg_text=cfg_text,
+            project_name=project_name,
+            station_name=station_name,
+            push_to_com=push_to_com,
+        )
+    return s7_hw_export_cfg(
+        station_name=station_name,
+        output_path=output_path,
+        from_com_project=from_com_project,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Read Block Source (Workspace or STEP 7 COM)"))
+def s7_block_read(
+    block_name: str = "OB1",
+    backend: str = "workspace",
+    project_name: Optional[str] = None,
+) -> str:
+    """Read an S7 block (OB/FB/FC/DB/UDT) from the offline workspace (`backend='workspace'`) or SIMATIC Manager COM (`backend='com'`)."""
+    if (backend or "workspace").strip().lower() == "com":
+        return s7_com_read_block(block_name=block_name, project_name=project_name)
+    return s7_read_program(block_name=block_name)
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Write Block (AWL/LAD/FBD/SCL/GRAPH/DB/UDT)"))
+def s7_block_write(
+    block_name: str = "OB1",
+    language: str = "AWL",
+    backend: str = "workspace",
+    source_code: Optional[str] = None,
+    networks: Optional[List[Dict[str, Any]]] = None,
+    symbols: Optional[Any] = None,
+    symbol_table: Optional[Any] = None,
+    device_comments: Optional[Any] = None,
+    db_number: Optional[int] = None,
+    udt_number: Optional[int] = None,
+    fields: Optional[List[Dict[str, Any]]] = None,
+    instance_of_fb: Optional[str] = None,
+    steps: Optional[List[Dict[str, Any]]] = None,
+    transitions: Optional[List[Dict[str, Any]]] = None,
+    title: str = "",
+    project_name: Optional[str] = None,
+    plc_type: str = "S7-300",
+    convert_to_lad: bool = False,
+    compile_via_com: bool = False,
+    expected_content_hash: Optional[str] = None,
+) -> str:
+    """
+    Unified multi-language STEP 7 Classic block writer supporting AWL/STL, LAD, FBD, SCL, S7-GRAPH (SFC),
+    Global/Instance Data Blocks (`DB`), and User-Defined Types (`UDT`) across offline workspace and Windows COM.
+    """
+    denied = _check_access_mode("s7_block_write", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    lang = (language or "AWL").strip().upper()
+    be = (backend or "workspace").strip().lower()
+
+    if lang == "DB":
+        eff_db = db_number
+        if eff_db is None:
+            m = re.match(r"^DB(\d+)$", block_name.strip().upper())
+            eff_db = int(m.group(1)) if m else 1
+        return s7_create_data_block(
+            db_number=int(eff_db),
+            fields=fields,
+            instance_of_fb=instance_of_fb,
+            title=title,
+            project_name=project_name,
+            compile_via_com=compile_via_com or (be == "com"),
+        )
+    if lang == "UDT":
+        eff_udt = udt_number
+        if eff_udt is None:
+            m = re.match(r"^UDT(\d+)$", block_name.strip().upper())
+            eff_udt = int(m.group(1)) if m else 1
+        return s7_create_udt(
+            udt_number=int(eff_udt),
+            fields=fields or [],
+            title=title,
+            project_name=project_name,
+            compile_via_com=compile_via_com or (be == "com"),
+        )
+    if lang == "SCL":
+        return s7_write_scl_block(
+            scl_code=source_code or "",
+            block_name=block_name,
+            project_name=project_name,
+            compile_via_com=compile_via_com or (be == "com"),
+        )
+    if lang in ("GRAPH", "SFC"):
+        m = re.match(r"^FB(\d+)$", block_name.strip().upper())
+        fb_num = int(m.group(1)) if m else 1
+        return s7_write_graph_block(
+            fb_number=fb_num,
+            steps=steps or [],
+            transitions=transitions or [],
+            title=title,
+            project_name=project_name,
+            compile_via_com=compile_via_com or (be == "com"),
+        )
+    if be == "com":
+        return s7_com_write_block(
+            block_name=block_name,
+            source_code=source_code,
+            networks=networks,
+            project_name=project_name,
+            convert_to_lad=convert_to_lad or (lang == "LAD"),
+            target_language=lang,
+            plc_type=plc_type,
+            expected_content_hash=expected_content_hash,
+        )
+    if source_code and networks is None:
+        # Write raw AWL/STL/LAD/FBD source directly into workspace project folder
+        proj = project_name or controller.project_name or "DefaultS7Project"
+        src_dir = WORKSPACE_DIR / "Projects" / proj / "Sources"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        out_path = src_dir / f"{block_name.strip().upper()}.awl"
+        out_path.write_text(source_code, encoding="utf-8")
+        return json.dumps(
+            {
+                "success": True,
+                "block_name": block_name.strip().upper(),
+                "language": lang,
+                "file_path": str(out_path),
+                "content_hash": hashlib.sha256(source_code.encode("utf-8")).hexdigest()[:16],
+            }, separators=(",", ":"),
+        )
+    return s7_write_program(
+        networks=networks or [],
+        symbols=symbols,
+        symbol_table=symbol_table,
+        device_comments=device_comments,
+        delivery_mode="headless_file",
+        plc_type=plc_type,
+        block_name=block_name,
+        expected_content_hash=expected_content_hash,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, title="Compare, Copy or Delete S7 Blocks"))
+def s7_block_manage(
+    action: str = "compare",
+    source_block: Optional[str] = None,
+    target_block: Optional[str] = None,
+    source_a: Optional[str] = None,
+    source_b: Optional[str] = None,
+    label_a: str = "Block A",
+    label_b: str = "Block B",
+    project_name: Optional[str] = None,
+    target_project: Optional[str] = None,
+    confirm_delete: bool = False,
+) -> str:
+    """Unified block lifecycle utility: `action='compare'` (read-only diff), `'copy'` (COM), or `'delete'` (COM)."""
+    act = (action or "compare").strip().lower()
+    if act == "compare":
+        return s7_compare_blocks(
+            source_a=source_a or "",
+            source_b=source_b or "",
+            label_a=label_a,
+            label_b=label_b,
+        )
+    denied = _check_access_mode("s7_block_manage", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    if act == "copy":
+        return s7_com_copy_block(
+            source_block=source_block or "FC1",
+            target_block=target_block or "FC2",
+            project_name=project_name,
+            target_project=target_project,
+        )
+    if act == "delete":
+        return s7_com_delete_block(
+            block_name=source_block or target_block or "",
+            project_name=project_name,
+            confirm_delete=confirm_delete,
+        )
+    return json.dumps({"success": False, "error": f"Unsupported action '{action}'."}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Convert & Validate Pure LAD / FBD"))
+def s7_block_convert(
+    target_language: str = "LAD",
+    action: str = "convert",
+    source_code: Optional[str] = None,
+    awl_source_path: Optional[str] = None,
+    target_awl_path: Optional[str] = None,
+    block_title: str = "",
+) -> str:
+    """Convert AWL/STL into 100% Siemens STEP 7 Classic LAD or FBD (`action='convert'`) or validate compliance (`action='validate'`)."""
+    lang = (target_language or "LAD").strip().upper()
+    act = (action or "convert").strip().lower()
+    if lang == "FBD":
+        if act == "validate":
+            return s7_validate_fbd_compliance(source_code=source_code or "")
+        return s7_convert_to_fbd(
+            source_code=source_code or "",
+            block_title=block_title,
+            target_awl_path=target_awl_path,
+        )
+    if act == "validate":
+        return s7_validate_lad_compliance(source_code=source_code, awl_source_path=awl_source_path)
+    return s7_convert_to_ladder(
+        source_code=source_code,
+        awl_source_path=awl_source_path,
+        target_awl_path=target_awl_path,
+        block_title=block_title,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Validate, Compile-Check or Annotate Block"))
+def s7_block_validate(
+    language: str = "AWL",
+    action: str = "validate",
+    source_code: Optional[str] = None,
+    networks: Optional[List[Dict[str, Any]]] = None,
+    symbols: Optional[Any] = None,
+    plc_type: str = "S7-300",
+    block_name: str = "OB1",
+    fb_number: int = 1,
+    steps: Optional[List[Dict[str, Any]]] = None,
+    transitions: Optional[List[Dict[str, Any]]] = None,
+    title: str = "",
+    style: str = "inline",
+) -> str:
+    """
+    Unified static validator & compiler check across AWL/STL, SCL, and S7-GRAPH:
+      - `action='validate'`: Validates AWL networks, SCL source, or GRAPH SFC structure.
+      - `action='compile_check'`: Compiles & syntax-checks a block in the active workspace.
+      - `action='annotate'`: Annotates AWL code with symbol names & comments.
+    """
+    act = (action or "validate").strip().lower()
+    lang = (language or "AWL").strip().upper()
+    if act == "compile_check":
+        return s7_compile_and_check(block_name=block_name)
+    if act == "annotate":
+        return s7_annotate_awl_code(
+            source_code=source_code,
+            networks=networks,
+            symbols=symbols,
+            style=style,
+            plc_type=plc_type,
+        )
+    if lang == "SCL":
+        return s7_validate_scl(scl_code=source_code or "")
+    if lang in ("GRAPH", "SFC"):
+        return s7_validate_graph_sfc(
+            fb_number=fb_number,
+            steps=steps or [],
+            transitions=transitions or [],
+            title=title,
+        )
+    return s7_validate_program(networks=networks or [], symbols=symbols, plc_type=plc_type)
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Manage Symbol Tables & Device Comments"))
+def s7_symbols_manage(
+    action: str = "read",
+    symbols: Optional[Any] = None,
+    device_comments: Optional[Any] = None,
+    query: Optional[str] = None,
+    filter_type: str = "all",
+    file_path: Optional[str] = None,
+    project_name: Optional[str] = None,
+    plc_type: str = "S7-300",
+    max_results: int = 50,
+) -> str:
+    """
+    Unified symbol table & comment manager:
+      - `action='read'` / `'write'` (offline symbol table)
+      - `action='read_comments'` / `'write_comments'`
+      - `action='search'`
+      - `action='com_export'` / `'com_import'` (Windows STEP 7 COM)
+    """
+    act = (action or "read").strip().lower()
+    if act in ("write", "write_comments", "com_import"):
+        denied = _check_access_mode("s7_symbols_manage", AccessMode.READ_WRITE)
+        if denied:
+            return denied
+    if act == "write":
+        return s7_write_symbol_table(symbols=symbols, import_via_gui=False, plc_type=plc_type)
+    if act == "read":
+        return s7_read_symbol_table(symbol_table_path=file_path)
+    if act == "write_comments":
+        return s7_write_device_comments(device_comments=device_comments, plc_type=plc_type, import_via_gui=False)
+    if act == "read_comments":
+        return s7_read_device_comments(comment_file_path=file_path)
+    if act == "search":
+        return s7_search_symbols_and_comments(
+            query=query or "",
+            filter_type=filter_type,
+            comment_file_path=file_path,
+            max_results=max_results,
+        )
+    if act == "com_export":
+        return s7_com_export_symbols(project_name=project_name, output_path=file_path)
+    if act == "com_import":
+        return s7_com_import_symbols(symbols=symbols, symbol_file_path=file_path, project_name=project_name)
+    return json.dumps({"success": False, "error": f"Unsupported action '{action}'."}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Build Project, Check Block Consistency & Auto-Generate Instance DBs"))
+def s7_project_build_and_check(
+    blocks: Optional[Dict[str, str]] = None,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+    station_name: Optional[str] = None,
+    project_name: Optional[str] = None,
+    auto_generate_instance_dbs: bool = True,
+    write_generated_dbs_to_workspace: bool = False,
+    require_mandatory_obs: bool = False,
+) -> str:
+    """
+    Deterministic multi-block STEP 7 Classic build & consistency checker:
+      1. Resolves topological compilation order (`UDT -> Global DB -> FC/FB -> Instance DB -> OB`).
+      2. Detects cyclic calls, missing called blocks, and invalid call parameter signatures.
+      3. Auto-generates missing FB Instance DBs (`CALL FB10, DB10`) and verifies existing Instance DB consistency.
+      4. Audits mandatory Siemens fault/startup OBs (`OB100`, `OB80`, `OB82`, `OB86`, `OB121`, `OB122`).
+      5. Computes the deterministic SHA-256 `project_fingerprint` bound to the FAT Verification Gate.
+    """
+    blk_map: Dict[str, str] = dict(blocks or {})
+    if not blk_map and (project_name or controller.project_name):
+        proj = project_name or controller.project_name
+        src_dir = WORKSPACE_DIR / "Projects" / str(proj) / "Sources"
+        if src_dir.is_dir():
+            for fp in sorted(src_dir.glob("*")):
+                if fp.suffix.lower() in (".awl", ".scl", ".gr7", ".stl", ".db", ".udt"):
+                    blk_map[fp.stem.upper()] = fp.read_text(encoding="utf-8", errors="replace")
+
+    hw_cfg_text: Optional[str] = None
+    if station_name and station_name in HW_STATIONS:
+        hw_cfg_text = HW_STATIONS[station_name].generate_cfg()
+
+    report = build_and_check_project(
+        blocks=blk_map,
+        symbols=symbols,
+        hw_cfg=hw_cfg_text,
+        auto_generate_instance_dbs=auto_generate_instance_dbs,
+        require_mandatory_obs=require_mandatory_obs,
+    )
+
+    written_files: Dict[str, str] = {}
+    if write_generated_dbs_to_workspace and report.get("generated_instance_dbs"):
+        denied = _check_access_mode("s7_project_build_and_check", AccessMode.READ_WRITE)
+        if denied:
+            return denied
+        proj = project_name or controller.project_name or "DefaultS7Project"
+        src_dir = WORKSPACE_DIR / "Projects" / str(proj) / "Sources"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        for db_key, db_src in report["generated_instance_dbs"].items():
+            fp = src_dir / f"{db_key}.awl"
+            fp.write_text(db_src, encoding="utf-8")
+            written_files[db_key] = str(fp)
+
+    ok = bool(report.get("valid", report.get("ok", False)))
+    return json.dumps(
+        {
+            "success": ok,
+            "failure_category": None if ok else FailureCategory.CONSISTENCY_ERROR.value,
+            "written_instance_dbs": written_files,
+            **report,
+        }, separators=(",", ":"),
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Load Project or Preset into Headless Verification Engine"))
+def s7_verify_load_project(
+    preset_id: Optional[str] = None,
+    name: str = "Autonomous STEP 7 Project",
+    blocks: Optional[Dict[str, str]] = None,
+    source_code: Optional[str] = None,
+    block_name: str = "OB1",
+    language: Optional[str] = None,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+    station_name: Optional[str] = None,
+    clock_memory_byte: Optional[int] = None,
+    ob35_cycle_ms: int = 100,
+    custom_fat_suite: Optional[List[Dict[str, Any]]] = None,
+    trace_channels: Optional[List[Dict[str, Any]]] = None,
+    cpu_family: str = "S7-300",
+) -> str:
+    """
+    Loads a multi-block agent project (`blocks={...}`), single-block source (`source_code`), or curated
+    industrial preset (`preset_id`) into the headless Siemens Verification Studio engine, automatically
+    applying configured station CPU properties (clock memory byte, OB35 period) and computing a SHA-256
+    `project_fingerprint`.
+    """
+    denied = _check_access_mode("s7_verify_load_project", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    sess = _get_verification_studio_session()
+
+    eff_clock = clock_memory_byte
+    eff_ob35 = ob35_cycle_ms
+    hw_cfg_text: Optional[str] = None
+    if station_name and station_name in HW_STATIONS:
+        st = HW_STATIONS[station_name]
+        hw_cfg_text = st.generate_cfg()
+        if eff_clock is None:
+            eff_clock = st.cpu_properties.clock_memory_byte
+        eff_ob35 = st.cpu_properties.ob35_cycle_ms
+
+    if blocks:
+        res = sess.load_project_blocks(
+            name=name,
+            blocks=blocks,
+            cpu_family=cpu_family,
+            symbols=symbols,
+            hw_cfg=hw_cfg_text,
+            clock_memory_byte=eff_clock,
+            ob35_cycle_ms=eff_ob35,
+            custom_fat_suite=custom_fat_suite,
+            trace_channels=trace_channels,
+        )
+    elif source_code:
+        sym_lines = "\n".join(
+            f"{s.get('symbol')}, {s.get('address')}, {s.get('data_type', 'BOOL')}"
+            for s in (symbols or [])
+            if s.get("symbol") and s.get("address")
+        )
+        res = sess.load_custom_program(
+            name=name,
+            source=source_code,
+            block_name=block_name,
+            language=language,
+            cpu_family=cpu_family,
+            symbols_text=sym_lines,
+        )
+        if eff_clock is not None:
+            sess.plc.clock_memory_byte = eff_clock
+        if custom_fat_suite:
+            sess.fat_suite = list(custom_fat_suite)
+    else:
+        res = sess.load_preset(preset_id or "conveyor_motor")
+
+    return json.dumps(
+        {
+            "success": bool(res.get("ok")),
+            "project_fingerprint": getattr(sess, "project_fingerprint", ""),
+            **res,
+        }, separators=(",", ":"),
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Debug Headless S7 PLC (Step, Breakpoints & Coverage)"))
+def s7_verify_debug(
+    action: str = "read_state",
+    cycles: int = 1,
+    tick_ms: Optional[int] = None,
+    network_id: Optional[str] = None,
+    address: Optional[str] = None,
+    operator: str = "==",
+    value: Optional[Any] = None,
+    data_type: Optional[str] = None,
+    breakpoint_id: Optional[str] = None,
+    cpu_mode: Optional[str] = None,
+) -> str:
+    """
+    Headless AI-agent debugger for the Siemens Verification Engine:
+      - `action='step_scan'`: Step 1 or N deterministic PLC scan cycles.
+      - `action='step_network'`: Execute a single network/rung and inspect live RLO power flow.
+      - `action='continue'`: Continue past a breakpoint hit.
+      - `action='set_breakpoint'`: Toggle a network breakpoint (`network_id`) or add a conditional data breakpoint (`address`, `operator`, `value`).
+      - `action='clear_breakpoints'`: Clear one (`breakpoint_id`) or all breakpoints.
+      - `action='cpu_mode'`: Set CPU mode (`RUN`, `RUN_P`, `STOP`, `MRES`).
+      - `action='read_coverage'`: Return per-network execution coverage statistics.
+      - `action='read_state'`: Return compact CPU LEDs, scan timing, diagnostics, power-flow, and coverage snapshot.
+    """
+    sess = _get_verification_studio_session()
+    act = (action or "read_state").strip().lower()
+    if act == "step_scan":
+        res = sess.step(cycles=max(1, int(cycles)), tick_ms=tick_ms)
+        return json.dumps({"success": True, **res}, separators=(",", ":"))
+    if act == "step_network":
+        res = sess.step(cycles=1, tick_ms=tick_ms, force_step=True)
+        return json.dumps({"success": True, **res}, separators=(",", ":"))
+    if act == "continue":
+        res = sess.control_cpu("continue")
+        return json.dumps({"success": bool(res.get("ok", True)), **res}, separators=(",", ":"))
+    if act == "cpu_mode":
+        res = sess.control_cpu(cpu_mode or "RUN_P")
+        return json.dumps({"success": bool(res.get("ok", True)), **res}, separators=(",", ":"))
+    if act == "set_breakpoint":
+        if network_id:
+            res = sess.manage_breakpoints("toggle_network", network_id=network_id)
+        else:
+            res = sess.manage_breakpoints(
+                "add_condition",
+                address=address,
+                operator=operator,
+                value=value,
+                data_type=data_type,
+            )
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    if act == "clear_breakpoints":
+        if breakpoint_id:
+            res = sess.manage_breakpoints("remove", id=breakpoint_id)
+        else:
+            res = sess.manage_breakpoints("clear_all")
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    snap = sess.get_state_snapshot()
+    proj_info = snap.get("project") or {}
+    cpu_info = snap.get("cpu") or {}
+    stats_info = cpu_info.get("stats") or {}
+    bp_info = snap.get("breakpoints") or {}
+    cov_summary = {
+        "coverage_pct": proj_info.get("coverage_pct", 0.0),
+        "covered_networks": proj_info.get("covered_networks", 0),
+        "total_networks": proj_info.get("total_networks", 0),
+    }
+    if act == "read_coverage":
+        return json.dumps(
+            {
+                "success": True,
+                "project_name": proj_info.get("name"),
+                "project_fingerprint": getattr(sess, "project_fingerprint", ""),
+                "scan_count": stats_info.get("scan_count", sess.plc.scan_count),
+                "coverage": cov_summary,
+            }, separators=(",", ":"),
+        )
+    return json.dumps(
+        {
+            "success": True,
+            "project_name": proj_info.get("name"),
+            "project_fingerprint": getattr(sess, "project_fingerprint", ""),
+            "cpu_mode": cpu_info.get("mode", sess.cpu_mode),
+            "leds": cpu_info.get("leds") or {},
+            "scan_count": stats_info.get("scan_count", sess.plc.scan_count),
+            "sim_time_ms": stats_info.get("sim_time_ms", sess.plc.sim_time_ms),
+            "scan_stats": stats_info,
+            "last_breakpoint_hit": bp_info.get("last_hit"),
+            "coverage": cov_summary,
+            "diagnostic_buffer": snap.get("diagnostic_buffer", [])[:15],
+        }, separators=(",", ":"),
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Headless VAT Watch Table & FRCE Force Table"))
+def s7_verify_io_and_force(
+    action: str = "read_vat",
+    address: Optional[str] = None,
+    value: Optional[Any] = None,
+    data_type: Optional[str] = None,
+    tab: str = "Custom",
+    symbol: str = "",
+    display_format: str = "DEC",
+    comment: str = "",
+) -> str:
+    """
+    Manipulate inputs, VAT watch tables, and authentic Siemens pre/post-scan Force Tables (`FRCE` LED):
+      - `action='write_tag'`: Write an address value into the simulated PLC memory.
+      - `action='force_set'`: Force an I/Q/M/DB/PI/PQ tag (lights CPU `FRCE` LED).
+      - `action='force_remove'` / `'force_clear_all'`: Clear active forces.
+      - `action='read_vat'`: Read all formatted VAT watch tables and active forces.
+      - `action='vat_add_tag'` / `'vat_remove_tag'` / `'vat_set_format'`: Manage VAT watch rows.
+    """
+    sess = _get_verification_studio_session()
+    act = (action or "read_vat").strip().lower()
+    if act == "write_tag":
+        res = sess.write_tag(address or "", value, data_type=data_type)
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    if act == "force_set":
+        res = sess.set_force(address or "", value, data_type=data_type)
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    if act == "force_remove":
+        res = sess.remove_force(address or "")
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    if act == "force_clear_all":
+        res = sess.clear_all_forces()
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    if act in ("vat_add_tag", "vat_remove_tag", "vat_set_format"):
+        sub_act = act.replace("vat_", "")
+        res = sess.manage_vat(
+            sub_act,
+            tab=tab,
+            address=address,
+            data_type=data_type,
+            symbol=symbol,
+            format=display_format,
+            comment=comment,
+        )
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    snap = sess.get_state_snapshot()
+    return json.dumps(
+        {
+            "success": True,
+            "leds": (snap.get("cpu") or {}).get("leds") or {},
+            "active_forces": snap.get("forces", []),
+            "vat_tables": snap.get("vat_tables", {}),
+        }, separators=(",", ":"),
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="1-Scan Trace Oscilloscope & Signal Analytics"))
+def s7_verify_trace(
+    action: str = "analyze",
+    channels: Optional[List[Any]] = None,
+    trigger_mode: str = "rising",
+    trigger_channel: Optional[str] = None,
+    threshold: float = 0.5,
+) -> str:
+    """
+    Programmatic 1-scan oscilloscope & signal analyzer for AI agents:
+      - `action='set_channels'`: Configure digital/analog trace channels.
+      - `action='arm'`: Arm pre/post-trigger capture (`rising`, `falling`, `gt`, `lt`, `manual`).
+      - `action='analyze'`: Compute min/max/mean/delta, rising/falling edges, duty cycle, chatter warnings & PID metrics.
+      - `action='export_csv'`: Export recorded trace buffer as CSV.
+      - `action='clear'`: Clear recorded samples.
+    """
+    sess = _get_verification_studio_session()
+    act = (action or "analyze").strip().lower()
+    res = sess.manage_trace(
+        act,
+        channels=channels,
+        mode=trigger_mode,
+        channel=trigger_channel,
+        threshold=threshold,
+    )
+    return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Inject Siemens OB/Hardware Faults into Simulator"))
+def s7_verify_inject_fault(
+    fault_id: str = "sensor_wire_break",
+    active: bool = True,
+) -> str:
+    """
+    Injects or clears realistic Siemens S7-300/S7-400 hardware & OB faults inside the verification simulator:
+      - `sensor_wire_break` (AI wire-break 32767 / OB82), `profibus_rack_failure` (BF/SF / OB86),
+        `scan_overrun_ob80` (OB80), `estop_stuck`, `motor_overload`, `ob121_prog_error`,
+        `ob122_io_access_error`, `brownout_warm_restart` (OB100), or `clear_all`.
+    """
+    sess = _get_verification_studio_session()
+    fid = (fault_id or "").strip().lower()
+    if fid == "clear_all":
+        for fdef in sess.FAULT_DEFINITIONS:
+            sess.set_fault(fdef["id"], False)
+        return json.dumps({"success": True, "cleared": True, "leds": sess._compute_cpu_leds()}, separators=(",", ":"))
+    if fid == "ob121_prog_error":
+        sess.plc.inject_diag_event(0x2522, ob_number=121, priority_class=26)
+        sess._log_diag("0x2522", "error", 121, "Injected OB121 programming error (area length error reading)")
+        if "OB121" not in sess.plc.blocks:
+            sess.plc.cpu_mode = "STOP"
+            sess.cpu_mode = "STOP"
+        return json.dumps({"success": True, "fault_id": fid, "cpu_mode": sess.cpu_mode, "leds": sess._compute_cpu_leds()}, separators=(",", ":"))
+    if fid == "ob122_io_access_error":
+        sess.plc.inject_diag_event(0x2942, ob_number=122, priority_class=26)
+        sess._log_diag("0x2942", "error", 122, "Injected OB122 I/O access error reading peripheral word")
+        if "OB122" not in sess.plc.blocks:
+            sess.plc.cpu_mode = "STOP"
+            sess.cpu_mode = "STOP"
+        return json.dumps({"success": True, "fault_id": fid, "cpu_mode": sess.cpu_mode, "leds": sess._compute_cpu_leds()}, separators=(",", ":"))
+    if fid == "brownout_warm_restart":
+        res = sess.trigger_brownout_warm_restart()
+        return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+    res = sess.set_fault(fid, active)
+    return json.dumps({"success": bool(res.get("ok")), **res}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, title="Run Automated FAT Suite & Issue SHA-256 Deploy Certificate"))
+def s7_verify_run_fat(
+    action: str = "run",
+    test_id: Optional[str] = None,
+    custom_scenarios: Optional[List[Dict[str, Any]]] = None,
+    project_fingerprint_override: Optional[str] = None,
+    report_format: str = "markdown",
+    verbose: bool = False,
+) -> str:
+    """Run isolated-clone FAT suite and issue SHA-256-bound deploy gate certificate."""
+    sess = _get_verification_studio_session()
+    act = (action or "run").strip().lower()
+    if act == "check_gate":
+        fp = project_fingerprint_override or getattr(sess, "project_fingerprint", "")
+        gate = FAT_GATE_LEDGER.verify_gate(fp)
+        return _mcp_json({"success": bool(gate.get("allowed")), "fat_gate": gate}, tool_name="s7_verify_run_fat")
+    if act == "list_certificates":
+        certs = FAT_GATE_LEDGER.list_certificates()
+        return _mcp_json({"success": True, "count": len(certs), "certificates": certs}, tool_name="s7_verify_run_fat")
+    if act == "report":
+        rep = sess.export_fat_report(fmt=report_format)
+        return _mcp_json({"success": bool(rep.get("ok")), **rep}, tool_name="s7_verify_run_fat")
+
+    res = sess.run_fat_suite(
+        test_id=test_id,
+        custom_scenarios=custom_scenarios,
+        ledger=FAT_GATE_LEDGER,
+        project_fingerprint_override=project_fingerprint_override,
+    )
+    ok = bool(res.get("ok")) and bool(res.get("passed"))
+    full_payload: Dict[str, Any] = {
+        "success": ok,
+        "failure_category": None if ok else FailureCategory.FAT_GATE_FAILED.value,
+        **res,
+    }
+    if verbose:
+        return _mcp_json(full_payload, tool_name="s7_verify_run_fat")
+
+    # Summary-first default: offload full per-assertion trace to ArtifactStore, surface failures inline
+    art = ARTIFACT_STORE.store(full_payload, tool_name="s7_verify_run_fat")
+    results_list = res.get("results") or []
+    failed_scenarios = [r for r in results_list if not r.get("passed", True)]
+    compact: Dict[str, Any] = {
+        "success": ok,
+        "ok": bool(res.get("ok")),
+        "passed": bool(res.get("passed")),
+        "passed_count": res.get("passed_count", sum(1 for r in results_list if r.get("passed"))),
+        "failed_count": res.get("failed_count", len(failed_scenarios)),
+        "total_count": res.get("total_count", len(results_list)),
+        "project_fingerprint": res.get("project_fingerprint"),
+        "fat_gate_certificate": res.get("fat_gate_certificate"),
+        "artifact_id": art["artifact_id"],
+        "resource_uri": art["resource_uri"],
+    }
+    if not ok:
+        compact["failure_category"] = FailureCategory.FAT_GATE_FAILED.value
+        compact["failed_scenarios"] = failed_scenarios[:5]
+    return _mcp_json(compact, tool_name="s7_verify_run_fat")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Read & Decode Online CPU SZL 0x00A0 Fault Diagnostics"))
+def s7_plc_diagnose_faults(
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    connection_type: str = "AUTO",
+) -> str:
+    """
+    Reads CPU identification (SZL 0x0011), CPU operating mode (SZL 0x0424), and raw diagnostic buffer
+    (SZL 0x00A0), then decodes every Siemens hex Event ID into human- and agent-actionable root causes,
+    missing error OBs (`OB80`/`OB82`/`OB86`/`OB121`/`OB122`), and concrete remediation steps.
+    """
+    try:
+        diag = runtime_client.read_cpu_diagnostics(
+            host=host, port=port, rack=rack, slot=slot, connection_type=connection_type
+        )
+        raw_buf = diag.get("diagnostics_buffer") or diag.get("diagnostic_buffer") or []
+        decoded = decode_szl_diagnostic_buffer(raw_buf)
+        return _mcp_json(
+            {
+                "success": bool(diag.get("ok", True)),
+                "host": host,
+                "port": port,
+                "rack": rack,
+                "slot": slot,
+                "order_number": diag.get("order_number"),
+                "cpu_mode": diag.get("cpu_mode"),
+                "healthy": (str(diag.get("cpu_mode", "")).upper() != "STOP") and (decoded["fatal_count"] == 0),
+                "diagnostics_summary": {
+                    "event_count": decoded["event_count"],
+                    "fatal_count": decoded["fatal_count"],
+                    "error_count": decoded["error_count"],
+                    "warning_count": decoded["warning_count"],
+                    "recommended_missing_obs": decoded["recommended_missing_obs"],
+                },
+                "decoded_events": decoded["decoded_events"],
+                "raw_diagnostic_buffer": raw_buf,
+            },
+            tool_name="s7_plc_diagnose_faults",
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
+        )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Diff Online PLC Blocks vs Offline Project"))
+def s7_plc_diff_online_offline(
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    project_path: Optional[str] = None,
+    project_name: Optional[str] = None,
+    offline_blocks: Optional[List[str]] = None,
+    compare_mc7_hashes: bool = False,
+    connection_type: str = "AUTO",
+) -> str:
+    """
+    Compares the live online CPU block directory (and optionally uploaded MC7 SHA-256 hashes & sizes)
+    against an offline `.s7p` STEP 7 project, workspace Sources folder, or explicit `offline_blocks` list.
+    """
+    try:
+        inv = runtime_client.list_online_blocks(
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            include_block_numbers=True,
+            connection_type=connection_type,
+        )
+        online_set = set(str(b).strip().upper() for b in inv.get("block_names", []))
+
+        offline_mc7: Dict[str, bytes] = {}
+        offline_set = set(str(b).strip().upper() for b in (offline_blocks or []))
+
+        if project_path or project_name:
+            target = Path(project_path).expanduser() if project_path else (WORKSPACE_DIR / "Projects" / str(project_name))
+            ext = extract_mc7_blocks_from_step7_project(target)
+            if ext.get("blocks"):
+                for k, raw in ext["blocks"].items():
+                    ku = str(k).strip().upper()
+                    offline_set.add(ku)
+                    offline_mc7[ku] = raw
+            src_dir = target / "Sources" if target.is_dir() else target.parent / "Sources"
+            if src_dir.is_dir():
+                for fp in src_dir.glob("*"):
+                    if fp.suffix.lower() in (".awl", ".scl", ".gr7", ".stl"):
+                        m = re.match(r"^(OB|FB|FC|DB|SDB)(\d+)$", fp.stem.upper())
+                        if m:
+                            offline_set.add(fp.stem.upper())
+
+        only_online = sorted(online_set - offline_set)
+        only_offline = sorted(offline_set - online_set)
+        in_both = sorted(online_set & offline_set)
+
+        hash_diffs: List[Dict[str, Any]] = []
+        if compare_mc7_hashes and in_both:
+            for bkey in in_both:
+                try:
+                    up = runtime_client.upload_block(
+                        block_name=bkey,
+                        host=host,
+                        port=port,
+                        rack=rack,
+                        slot=slot,
+                        save_to_backup=False,
+                        connection_type=connection_type,
+                    )
+                    if up.get("ok"):
+                        on_sha = up.get("sha256")
+                        off_raw = offline_mc7.get(bkey)
+                        off_sha = hashlib.sha256(off_raw).hexdigest() if off_raw is not None else None
+                        hash_diffs.append(
+                            {
+                                "block_name": bkey,
+                                "online_sha256": on_sha,
+                                "offline_sha256": off_sha,
+                                "online_bytes": up.get("byte_length"),
+                                "offline_bytes": len(off_raw) if off_raw is not None else None,
+                                "identical": (on_sha == off_sha) if off_sha else None,
+                            }
+                        )
+                except Exception as exc:
+                    hash_diffs.append({"block_name": bkey, "error": str(exc)})
+
+        has_diff = bool(only_online or only_offline or any(h.get("identical") is False for h in hash_diffs))
+        return json.dumps(
+            {
+                "success": True,
+                "in_sync": not has_diff,
+                "host": host,
+                "port": port,
+                "online_block_count": len(online_set),
+                "offline_block_count": len(offline_set),
+                "only_online": only_online,
+                "only_offline": only_offline,
+                "in_both": in_both,
+                "mc7_hash_comparison": hash_diffs,
+            }, separators=(",", ":"),
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
+        )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Read Online PLC Tags (Single, Batch or Watch Table)"))
+def s7_plc_read(
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    address: Optional[str] = None,
+    data_type: Optional[str] = None,
+    items: Optional[List[Dict[str, Any]]] = None,
+    samples: int = 1,
+    interval_ms: int = 100,
+    symbol_table: Optional[Any] = None,
+    project_name: Optional[str] = None,
+) -> str:
+    """
+    Unified high-speed online PLC tag reader over S7comm ISO-on-TCP or Virtual PLC:
+      - Pass `address` for a single tag read.
+      - Pass `items` (`[{address, data_type}]`) for multi-item PDU-packed batch read.
+      - Pass `items` + `samples > 1` for multi-sample VAT watch-table monitoring.
+    """
+    if items is not None and int(samples) > 1:
+        return s7_monitor_watch_table(
+            tags=items,
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            symbol_table=symbol_table,
+            project_name=project_name,
+            samples=samples,
+            interval_ms=interval_ms,
+        )
+    if items is not None:
+        return s7_runtime_batch_read(
+            items=items,
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            project_name=project_name,
+        )
+    return s7_runtime_read(
+        address=address or "M0.0",
+        data_type=data_type,
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        project_name=project_name,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Write Online PLC Tags (Dual-Guarded Single or Batch)"))
+def s7_plc_write(
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    address: Optional[str] = None,
+    value: Optional[Any] = None,
+    data_type: Optional[str] = None,
+    items: Optional[List[Dict[str, Any]]] = None,
+    confirm_live_write: bool = False,
+    project_name: Optional[str] = None,
+    approval_ticket: Optional[str] = None,
+) -> str:
+    """
+    Dual-guarded online PLC tag writer (`--mode full` + `S7_WRITES_ENABLED=true` + `confirm_live_write=True`).
+    Enforces Plant Safety Policy locked I/O zones, human approval tickets on production targets,
+    and live machine-safe-state interlocks before writing any byte.
+    """
+    target_id = f"{host.strip().lower()}:{int(port)}:r{int(rack)}s{int(slot)}"
+    addrs_to_write: List[str] = []
+    if items is not None:
+        addrs_to_write = [str(it.get("address") or "") for it in items if isinstance(it, dict)]
+    elif address:
+        addrs_to_write = [str(address)]
+
+    # 1. Locked Safety I/O Zone Guard (ALWAYS enforced with byte/word overlap detection!)
+    for wr_addr in addrs_to_write:
+        z_locked, z_info = SAFETY_GATE.policy.check_address_write_locked(wr_addr)
+        if z_locked and z_info:
+            AUDIT_LOGGER.record(
+                tool="s7_plc_write",
+                action="locked_io_write_blocked",
+                target=target_id,
+                success=False,
+                status="SAFETY_POLICY_BLOCKED",
+                failure_category=FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                details=z_info,
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "status": "SAFETY_POLICY_BLOCKED",
+                    "failure_category": FailureCategory.SAFETY_POLICY_VIOLATION.value,
+                    "locked_zone": z_info,
+                    "error": (
+                        f"Write to '{wr_addr}' blocked by Plant Safety Policy: overlaps locked safety zone "
+                        f"'{z_info['locked_zone']}' ({z_info['label']})."
+                    ),
+                }, separators=(",", ":"),
+            )
+
+    # 2. Cryptographic Human Approval Ticket & Live Safe-State Interlocks on production targets
+    req_human, req_reason = SAFETY_GATE.policy.requires_human_approval(host=host, port=port, rack=rack, slot=slot)
+    if req_human or approval_ticket:
+        if not approval_ticket:
+            AUDIT_LOGGER.record(
+                tool="s7_plc_write",
+                action="human_approval_required",
+                target=target_id,
+                success=False,
+                status="HUMAN_APPROVAL_REQUIRED",
+                failure_category=FailureCategory.APPROVAL_REQUIRED.value,
+                details={"addresses": addrs_to_write, "reason": req_reason},
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "status": "HUMAN_APPROVAL_REQUIRED",
+                    "failure_category": FailureCategory.APPROVAL_REQUIRED.value,
+                    "target": target_id,
+                    "error": f"{req_reason} Pass a Senior Engineer signed `approval_ticket` to authorize live writes.",
+                }, separators=(",", ":"),
+            )
+        ver = SAFETY_GATE.ticket_manager.verify_and_consume(
+            approval_ticket,
+            expected_target=target_id,
+            expected_scope="write",
+            consume=False,
+        )
+        if not ver.get("allowed"):
+            AUDIT_LOGGER.record(
+                tool="s7_plc_write",
+                action="human_approval_rejected",
+                target=target_id,
+                success=False,
+                status="APPROVAL_INVALID",
+                failure_category=FailureCategory.APPROVAL_INVALID.value,
+                details={"reason": ver.get("reason")},
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "status": "APPROVAL_INVALID",
+                    "failure_category": FailureCategory.APPROVAL_INVALID.value,
+                    "error": ver.get("message"),
+                }, separators=(",", ":"),
+            )
+        safe_interlocks_cfg = SAFETY_GATE.policy.safe_state_interlocks_for(host=host, port=port, rack=rack, slot=slot)
+        if safe_interlocks_cfg and host.strip().lower() != "virtual":
+            def _read_wr_interlock(addr: str, dtype: Optional[str]) -> Dict[str, Any]:
+                return runtime_client.read_memory(address_or_symbol=addr, data_type=dtype, host=host, port=port, rack=rack, slot=slot)
+            il_rep = evaluate_safe_state_interlocks(safe_interlocks_cfg, _read_wr_interlock)
+            if not il_rep.get("allowed"):
+                AUDIT_LOGGER.record(
+                    tool="s7_plc_write",
+                    action="safe_state_interlock_blocked",
+                    target=target_id,
+                    success=False,
+                    status="SAFE_STATE_INTERLOCK_BLOCKED",
+                    failure_category=FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                    details={"failed_interlocks": il_rep.get("failed_interlocks")},
+                )
+                return json.dumps(
+                    {
+                        "success": False,
+                        "status": "SAFE_STATE_INTERLOCK_BLOCKED",
+                        "failure_category": FailureCategory.SAFE_STATE_INTERLOCK_FAILED.value,
+                        "safe_state_interlocks": il_rep,
+                        "error": "Live machine-safe-state interlock failed; write aborted.",
+                    }, separators=(",", ":"),
+                )
+        consumed = SAFETY_GATE.ticket_manager.verify_and_consume(
+            approval_ticket,
+            expected_target=target_id,
+            expected_scope="write",
+            consume=True,
+        )
+        if not consumed.get("allowed"):
+            return json.dumps(
+                {
+                    "success": False,
+                    "status": "APPROVAL_INVALID",
+                    "failure_category": FailureCategory.APPROVAL_INVALID.value,
+                    "error": consumed.get("message"),
+                }, separators=(",", ":"),
+            )
+        AUDIT_LOGGER.record(
+            tool="s7_plc_write",
+            action="human_approval_consumed",
+            target=target_id,
+            actor=str(consumed.get("approver_id") or ""),
+            success=True,
+            status="AUTHORIZED",
+            details={"ticket_id": consumed.get("ticket_id"), "addresses": addrs_to_write},
+        )
+
+    if items is not None:
+        return s7_runtime_batch_write(
+            items=items,
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            confirm_live_write=confirm_live_write,
+            project_name=project_name,
+        )
+    return s7_runtime_write(
+        address=address or "",
+        value=value,
+        data_type=data_type,
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        confirm_live_write=confirm_live_write,
+        project_name=project_name,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Remote CPU RUN / STOP Control"))
+def s7_plc_cpu_control(
+    action: str = "RUN",
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    confirm_live_write: bool = False,
+) -> str:
+    """Dual-guarded remote S7comm CPU operating mode control (`RUN` / `STOP` / `WARM_RESTART`)."""
+    return s7_runtime_cpu_control(
+        action=action,
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        confirm_live_write=confirm_live_write,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Snapshot, Migrate & Restore Live Online DB Actual Values"))
+def s7_plc_snapshot_and_restore_db(
+    db_number: int,
+    action: str = "snapshot",
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    byte_length: Optional[int] = None,
+    fields: Optional[List[Dict[str, Any]]] = None,
+    db_source: Optional[str] = None,
+    new_fields: Optional[List[Dict[str, Any]]] = None,
+    new_db_source: Optional[str] = None,
+    snapshot_path: Optional[str] = None,
+    connection_type: str = "AUTO",
+    confirm_live_write: bool = False,
+) -> str:
+    """
+    Live Data Block commissioning safety tool:
+      - `action='snapshot'`: Reads raw live RAM bytes from `DB<n>`, decodes typed actual values using
+        `fields`/`db_source` if supplied, and saves a persistent binary + JSON snapshot.
+      - `action='migrate_preview'`: Snapshots live `DB<n>` and computes schema-aware migration into `new_fields`/`new_db_source`
+        (reporting preserved, added, type-changed, and removed fields) without writing to the PLC.
+      - `action='restore'`: Restores raw DB actual values from `snapshot_path` back to live PLC RAM (dual-guarded).
+    """
+    act = (action or "snapshot").strip().lower()
+    if act == "restore":
+        denied = _check_access_mode("s7_plc_snapshot_and_restore_db", AccessMode.FULL)
+        if denied:
+            return denied
+        if not runtime_client.writes_enabled(confirm_live_write, host=host, port=port):
+            return json.dumps(
+                {
+                    "success": False,
+                    "failure_category": FailureCategory.WRITE_GUARDRAIL_BLOCKED.value,
+                    "error": "Restoring live DB actual values requires --mode full, S7_WRITES_ENABLED=true, and confirm_live_write=True.",
+                }, separators=(",", ":"),
+            )
+        if not snapshot_path or not Path(snapshot_path).is_file():
+            return json.dumps({"success": False, "error": f"Snapshot file not found: {snapshot_path}"}, separators=(",", ":"))
+        raw = Path(snapshot_path).read_bytes()
+        wr = _write_db_bytes_helper(
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            db_number=db_number,
+            raw_bytes=raw,
+            connection_type=connection_type,
+        )
+        return json.dumps({"success": bool(wr.get("ok")), "action": "restore", "snapshot_path": snapshot_path, **wr}, separators=(",", ":"))
+
+    try:
+        eff_len = byte_length
+        if eff_len is None and (fields or db_source):
+            _, meta = build_db_mc7_block(db_number=db_number, fields=fields, db_source=db_source)
+            eff_len = int(meta.get("data_length_bytes", 0))
+        if eff_len is None or eff_len <= 0:
+            up = runtime_client.upload_block(
+                block_name=f"DB{int(db_number)}",
+                host=host,
+                port=port,
+                rack=rack,
+                slot=slot,
+                save_to_backup=False,
+                connection_type=connection_type,
+            )
+            eff_len = max(1, int(up.get("mc7_size", 32))) if up.get("ok") else 32
+
+        raw_live = _read_db_bytes_helper(
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            db_number=db_number,
+            length=int(eff_len),
+            start=0,
+            connection_type=connection_type,
+        )
+        snap_dir = WORKSPACE_DIR / "db_snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_bin = Path(snapshot_path) if snapshot_path else (snap_dir / f"DB{int(db_number)}_{ts}.bin")
+        out_bin.parent.mkdir(parents=True, exist_ok=True)
+        out_bin.write_bytes(raw_live)
+
+        decoded_values: Optional[Dict[str, Any]] = None
+        if fields or db_source:
+            dec = decode_db_bytes_by_schema(raw_live, fields=fields, db_source=db_source)
+            decoded_values = {
+                item["name"]: {
+                    "value": dec["values"].get(item["name"]),
+                    "data_type": item["data_type"],
+                    "byte_offset": item["byte_offset"],
+                    "bit_offset": item.get("bit_offset"),
+                }
+                for item in dec.get("layout", [])
+            }
+
+        migration: Optional[Dict[str, Any]] = None
+        if act == "migrate_preview" and (new_fields or new_db_source):
+            mig = migrate_db_actual_values(
+                db_number=db_number,
+                online_raw_bytes=raw_live,
+                new_fields=new_fields,
+                new_db_source=new_db_source,
+                old_fields=fields,
+                old_db_source=db_source,
+            )
+            migration = {k: v for k, v in mig.items() if k != "merged_mc7_bytes"}
+
+        return json.dumps(
+            {
+                "success": True,
+                "action": act,
+                "db_number": int(db_number),
+                "byte_length": len(raw_live),
+                "sha256": hashlib.sha256(raw_live).hexdigest(),
+                "snapshot_path": str(out_bin),
+                "raw_hex": raw_live.hex(),
+                "decoded_values": decoded_values,
+                "migration_preview": migration,
+            }, separators=(",", ":"),
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"success": False, "failure_category": FailureCategory.TRANSPORT_ERROR.value, "error": str(exc)}, separators=(",", ":"),
+        )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="List or Execute Deploy Rollback Transaction"))
+def s7_plc_rollback(
+    action: str = "rollback",
+    transaction_id: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    connection_type: str = "AUTO",
+    timeout_s: float = 20.0,
+    confirm_live_write: bool = False,
+) -> str:
+    """
+    Manages persistent deployment rollback transactions:
+      - `action='list'`: Lists recent archived pre-deploy transactions with backed-up blocks & DB snapshots.
+      - `action='rollback'`: Restores all backed-up `.mc7` blocks, deletes newly-added blocks, restores live DB
+        actual values, and returns CPU to `RUN` if it was `RUN` before deploy (dual-guarded).
+    """
+    act = (action or "rollback").strip().lower()
+    if act == "list":
+        txs = DEPLOY_TX_MANAGER.list_transactions(limit=25)
+        return json.dumps({"success": True, "count": len(txs), "transactions": txs}, separators=(",", ":"))
+
+    denied = _check_access_mode("s7_plc_rollback", AccessMode.FULL)
+    if denied:
+        return denied
+    if not runtime_client.writes_enabled(confirm_live_write, host=host, port=port):
+        return json.dumps(
+            {
+                "success": False,
+                "failure_category": FailureCategory.WRITE_GUARDRAIL_BLOCKED.value,
+                "error": "Rolling back PLC blocks requires --mode full, S7_WRITES_ENABLED=true, and confirm_live_write=True.",
+            }, separators=(",", ":"),
+        )
+
+    tx_id = transaction_id
+    if not tx_id:
+        txs = DEPLOY_TX_MANAGER.list_transactions(limit=1)
+        if not txs:
+            return json.dumps({"success": False, "error": "No deploy transactions available to roll back."}, separators=(",", ":"))
+        tx_id = str(txs[0].get("transaction_id"))
+
+    report = DEPLOY_TX_MANAGER.execute_rollback(
+        tx_id=tx_id,
+        download_block_fn=lambda b_raw: runtime_client.download_block(
+            block_bytes=b_raw,
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            activate=True,
+            copy_ram_to_rom=False,
+            timeout_s=timeout_s,
+            connection_type=connection_type,
+            confirm_live_write=confirm_live_write,
+        ),
+        delete_block_fn=lambda bt_s, bn_i: runtime_client.delete_block(
+            block_name=f"{bt_s}{bn_i}",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            backup_before_delete=False,
+            timeout_s=timeout_s,
+            connection_type=connection_type,
+            confirm_live_write=confirm_live_write,
+        ),
+        write_db_bytes_fn=lambda db_n, raw_b: _write_db_bytes_helper(
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            db_number=db_n,
+            raw_bytes=raw_b,
+            connection_type=connection_type,
+        ),
+        cpu_control_fn=lambda act_s: runtime_client.cpu_control(
+            action=act_s.upper(),
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            confirm_live_write=confirm_live_write,
+            connection_type=connection_type,
+        ),
+    )
+    return json.dumps({"success": bool(report.get("ok")), **report}, separators=(",", ":"))
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, destructive=True, open_world=True, title="Online PLC Block Operations (Upload, Delete, RAM-to-ROM)"))
+def s7_plc_block_ops(
+    action: str = "upload",
+    block_name: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    save_to_backup: bool = True,
+    output_path: Optional[str] = None,
+    include_hex: bool = False,
+    backup_before_delete: bool = True,
+    project_name: Optional[str] = None,
+    subnet_type: str = "TCP_IP",
+    connection_type: str = "AUTO",
+    timeout_s: float = 20.0,
+    confirm_live_write: bool = False,
+) -> str:
+    """
+    Unified online PLC block management over S7comm TCP (or STEP 7 COM station upload):
+      - `action='upload'`: Upload a compiled `.mc7` block from CPU RAM/Load memory.
+      - `action='upload_station'`: Upload full hardware + program station via STEP 7 COM.
+      - `action='delete'`: Delete an online block (dual-guarded, with pre-delete backup).
+      - `action='copy_ram_to_rom'`: Persist active RAM blocks to MMC/EPROM via `_MODU` (dual-guarded).
+    """
+    act = (action or "upload").strip().lower()
+    if act == "upload_station":
+        return s7_com_upload_station(
+            project_name=project_name,
+            rack=rack,
+            slot=slot,
+            address=host,
+            subnet_type=subnet_type,
+        )
+    if act == "delete":
+        return s7_plc_delete_block(
+            block_name=block_name or "",
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            backup_before_delete=backup_before_delete,
+            connection_type=connection_type,
+            timeout_s=timeout_s,
+            confirm_live_write=confirm_live_write,
+        )
+    if act == "copy_ram_to_rom":
+        return s7_plc_copy_ram_to_rom(
+            host=host,
+            port=port,
+            rack=rack,
+            slot=slot,
+            connection_type=connection_type,
+            timeout_s=timeout_s,
+            confirm_live_write=confirm_live_write,
+        )
+    return s7_plc_upload_block(
+        block_name=block_name or "OB1",
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        save_to_backup=save_to_backup,
+        output_path=output_path,
+        include_hex=include_hex,
+        connection_type=connection_type,
+        timeout_s=timeout_s,
+    )
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Generate Autonomous Commissioning Handover Package"))
+def s7_generate_handover_package(
+    project_name: str,
+    station_name: Optional[str] = None,
+    build_report: Optional[Dict[str, Any]] = None,
+    io_contract_report: Optional[Dict[str, Any]] = None,
+    static_audit: Optional[Dict[str, Any]] = None,
+    fat_certificate: Optional[Dict[str, Any]] = None,
+    online_diff: Optional[Dict[str, Any]] = None,
+    output_dir: Optional[str] = None,
+    include_inline_markdown: bool = False,
+) -> str:
+    """Export signed Markdown/JSON commissioning handover dossier and audit ledger."""
+    denied = _check_access_mode("s7_generate_handover_package", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    hw_val = HW_STATIONS[station_name].validate() if (station_name and station_name in HW_STATIONS) else None
+    eff_build = build_report if build_report is not None else {
+        "valid": True,
+        "block_count": 0,
+        "build_order": [],
+        "project_fingerprint": (
+            _VERIFICATION_STUDIO_SESSION.project_fingerprint if _VERIFICATION_STUDIO_SESSION is not None else ""
+        ),
+    }
+    eff_cert = fat_certificate
+    if eff_cert is None:
+        fp = eff_build.get("project_fingerprint") or (
+            _VERIFICATION_STUDIO_SESSION.project_fingerprint if _VERIFICATION_STUDIO_SESSION is not None else ""
+        )
+        if fp:
+            eff_cert = FAT_GATE_LEDGER.get_certificate(str(fp))
+    txs = DEPLOY_TX_MANAGER.list_transactions(limit=20)
+    out_path = Path(output_dir).expanduser() if output_dir else (WORKSPACE_DIR / "handover" / re.sub(r"[^A-Za-z0-9_.-]+", "_", project_name))
+    pkg = generate_handover_package(
+        project_name=project_name,
+        build_report=eff_build,
+        hw_validation=hw_val,
+        io_contract=io_contract_report,
+        static_audit=static_audit,
+        fat_certificate=eff_cert,
+        online_diff=online_diff,
+        transactions=txs,
+        output_dir=out_path,
+    )
+    written = pkg.get("written_files") or {}
+    md_path = written.get("markdown_path") or pkg.get("markdown_path")
+    js_path = written.get("json_path") or pkg.get("json_path")
+    if include_inline_markdown:
+        return _mcp_json(
+            {"success": True, "markdown_path": md_path, "json_path": js_path, **pkg},
+            tool_name="s7_generate_handover_package",
+        )
+    art = ARTIFACT_STORE.store(pkg, tool_name="s7_generate_handover_package")
+    compact_pkg = {
+        "success": True,
+        "project_name": project_name,
+        "markdown_path": md_path,
+        "json_path": js_path,
+        "project_fingerprint": eff_build.get("project_fingerprint"),
+        "fat_status": (eff_cert or {}).get("gate_status"),
+        "transactions_logged": len(txs),
+        "artifact_id": art["artifact_id"],
+        "resource_uri": art["resource_uri"],
+    }
+    return _mcp_json(compact_pkg, tool_name="s7_generate_handover_package")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Evaluate Change Against Industrial OT Safety Gate & Mint Review Dossier"))
+def s7_safety_evaluate_change(
+    project_name: str,
+    blocks: Dict[str, str],
+    host: str = "127.0.0.1",
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    baseline_blocks: Optional[Dict[str, str]] = None,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+    mc7_blocks_hex: Optional[Dict[str, str]] = None,
+    project_fingerprint_override: Optional[str] = None,
+    shadow_replay_report: Optional[Dict[str, Any]] = None,
+    extra_invariants: Optional[List[Dict[str, Any]]] = None,
+    fuzz_cycles: int = 200,
+) -> str:
+    """Run OT Safety Gate (policy, static hazards, formal invariant prover, fuzzing) and mint human review dossier."""
+    denied = _check_access_mode("s7_safety_evaluate_change", AccessMode.READ_WRITE)
+    if denied:
+        return denied
+    mc7_bytes_map: Optional[Dict[str, bytes]] = None
+    if mc7_blocks_hex:
+        mc7_bytes_map = {k: bytes.fromhex(re.sub(r"\s+", "", str(v))) for k, v in mc7_blocks_hex.items()}
+    fp_check = project_fingerprint_override or compute_project_fingerprint(
+        blocks=blocks if not mc7_bytes_map else None,
+        mc7_blocks=mc7_bytes_map,
+        symbols=symbols,
+    )
+    fat_cert = FAT_GATE_LEDGER.get_certificate(fp_check)
+    fat_status = (fat_cert or {}).get("gate_status", "NOT_CERTIFIED")
+    rec = SAFETY_GATE.evaluate_change(
+        project_name=project_name,
+        blocks=blocks,
+        host=host,
+        port=port,
+        rack=rack,
+        slot=slot,
+        baseline_blocks=baseline_blocks,
+        symbols=symbols,
+        mc7_blocks=mc7_bytes_map,
+        project_fingerprint_override=project_fingerprint_override,
+        shadow_replay_report=shadow_replay_report,
+        extra_invariants=extra_invariants,
+        fat_status=fat_status,
+        fuzz_cycles=fuzz_cycles,
+    )
+    passed = bool(rec["safety_gate_passed"])
+    fail_cat: Optional[str] = None
+    if not rec["static_hazards"]["passed"]:
+        fail_cat = FailureCategory.STATIC_HAZARD_BLOCKED.value
+    elif not rec["formal_invariants"]["passed"]:
+        fail_cat = FailureCategory.INVARIANT_VIOLATION.value
+
+    AUDIT_LOGGER.record(
+        tool="s7_safety_evaluate_change",
+        action="evaluate_change",
+        target=rec["target"],
+        content_hash=rec["project_fingerprint"],
+        success=passed,
+        status=rec["status"],
+        failure_category=fail_cat,
+        details={
+            "change_request_id": rec["change_request_id"],
+            "risk": rec["risk"]["level"],
+            "blocking_hazards": rec["static_hazards"]["blocking_count"],
+            "invariant_violations": rec["formal_invariants"].get("violated_count", 0),
+        },
+    )
+    art = ARTIFACT_STORE.store(rec, tool_name="s7_safety_evaluate_change")
+    compact = {
+        "success": passed,
+        "status": rec["status"],
+        "failure_category": fail_cat,
+        "change_request_id": rec["change_request_id"],
+        "target": rec["target"],
+        "project_fingerprint": rec["project_fingerprint"],
+        "risk": rec["risk"],
+        "static_hazards_passed": rec["static_hazards"]["passed"],
+        "blocking_hazards": rec["static_hazards"]["blocking_hazards"][:5],
+        "formal_invariants_passed": rec["formal_invariants"]["passed"],
+        "proven_invariants": f"{rec['formal_invariants'].get('proven_count', 0)}/{rec['formal_invariants'].get('invariant_count', 0)}",
+        "exhaustive_vectors": rec["formal_invariants"].get("exhaustive_vectors_checked", 0),
+        "fuzz_cycles": rec["formal_invariants"].get("fuzz_cycles_checked", 0),
+        "counterexamples": rec["formal_invariants"].get("counterexamples", [])[:3],
+        "dossier_markdown_path": rec.get("dossier_markdown_path"),
+        "dossier_json_path": rec.get("dossier_json_path"),
+        "engineer_signoff_cli": (
+            f'python3 simatic_s7_mcp_server.py approve-change --request {rec["change_request_id"]} '
+            f'--approver "<ENGINEER_NAME>" --reason "<REVIEW_NOTE>"'
+            if passed
+            else None
+        ),
+        "artifact_id": art["artifact_id"],
+        "resource_uri": art["resource_uri"],
+    }
+    return _mcp_json(compact, tool_name="s7_safety_evaluate_change")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, open_world=True, title="Run Read-Only Live PLC I/O Shadow Replay on VirtualS7PLC"))
+def s7_safety_shadow_replay(
+    candidate_blocks: Dict[str, str],
+    baseline_blocks: Optional[Dict[str, str]] = None,
+    recorded_frames: Optional[List[Dict[str, Any]]] = None,
+    host: Optional[str] = None,
+    port: int = 102,
+    rack: int = 0,
+    slot: int = 2,
+    input_addresses: Optional[List[str]] = None,
+    output_addresses: Optional[List[str]] = None,
+    capture_cycles: int = 10,
+    tick_ms: int = 20,
+    symbols: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Run read-only live PLC I/O shadow replay on VirtualS7PLC and return behavioral diff report."""
+    live_read_fn = None
+    if not recorded_frames and host:
+        def _live_ro_snapshot(addrs: List[str]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            for a in addrs:
+                rd = runtime_client.read_memory(address_or_symbol=a, host=host, port=port, rack=rack, slot=slot)
+                if rd.get("ok") and "value" in rd:
+                    out[a] = rd["value"]
+            return out
+        live_read_fn = _live_ro_snapshot
+
+    res = run_shadow_replay(
+        candidate_blocks=candidate_blocks,
+        baseline_blocks=baseline_blocks,
+        recorded_frames=recorded_frames,
+        live_read_fn=live_read_fn,
+        input_addresses=input_addresses,
+        output_addresses=output_addresses,
+        capture_cycles=capture_cycles,
+        tick_ms=tick_ms,
+        symbols=symbols,
+    )
+    AUDIT_LOGGER.record(
+        tool="s7_safety_shadow_replay",
+        action="shadow_replay",
+        target=f"{host}:{port}" if host else "recorded_trace",
+        success=bool(res.get("ok")),
+        status="COMPLETED" if res.get("ok") else "FAILED",
+        details={
+            "cycles_replayed": res.get("cycles_replayed", 0),
+            "divergent_cycles": res.get("divergent_cycles", 0),
+            "unexpected_energizations": res.get("unexpected_energization_count", 0),
+        },
+    )
+    return _mcp_json({"success": bool(res.get("ok")), **res}, tool_name="s7_safety_shadow_replay")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Inspect Plant Safety Policy, Staged Change Requests & Verify IEC 62443 Audit Chain"))
+def s7_safety_policy_status(
+    action: str = "summary",
+    change_request_id: Optional[str] = None,
+    limit: int = 20,
+) -> str:
+    """Inspect read-only Plant Safety Policy summary, staged change requests, and verify IEC 62443 audit chain."""
+    act = (action or "summary").strip().lower()
+    if act == "summary":
+        chain = AuditLogger.verify_chain(AUDIT_LOGGER.log_path)
+        return _mcp_json(
+            {
+                "success": True,
+                "policy": SAFETY_GATE.policy.summary(),
+                "recent_change_requests": SAFETY_GATE.cr_store.list_recent(limit=min(limit, 10)),
+                "audit_chain_valid": chain["valid"],
+                "audit_entries": chain["entries_checked"],
+                "signing_key_configured": len((os.environ.get("S7_APPROVAL_SIGNING_KEY", "") or "").encode("utf-8")) >= 16,
+            },
+            tool_name="s7_safety_policy_status",
+        )
+    if act == "list_requests":
+        rows = SAFETY_GATE.cr_store.list_recent(limit=limit)
+        return _mcp_json(
+            {
+                "success": True,
+                "count": len(rows),
+                "requests_toon": encode_toon_table("requests", rows, ["id", "project", "target", "status", "risk", "created"]),
+            },
+            tool_name="s7_safety_policy_status",
+        )
+    if act == "get_request":
+        if not change_request_id:
+            return minify_json({"success": False, "error": "change_request_id is required (format: cr_<12hex>)."})
+        try:
+            rec = SAFETY_GATE.cr_store.load(change_request_id)
+            return _mcp_json({"success": True, **rec}, tool_name="s7_safety_policy_status")
+        except Exception as exc:
+            return minify_json({"success": False, "error": str(exc)})
+    if act == "verify_audit_chain":
+        chain = AuditLogger.verify_chain(AUDIT_LOGGER.log_path)
+        return _mcp_json({"success": bool(chain["valid"]), **chain}, tool_name="s7_safety_policy_status")
+    return minify_json({"success": False, "error": f"Unsupported action '{act}'. Use summary|list_requests|get_request|verify_audit_chain."})
 
 
 # ============================================================================
@@ -11401,42 +13897,382 @@ def resource_s7_iec_reference() -> str:
 
 @mcp.resource("s7://workspace/status")
 def resource_s7_workspace_status() -> str:
-    """Current SIMATIC STEP 7 MCP server readiness, access mode, and loaded HW stations."""
-    return json.dumps(
+    """Current SIMATIC STEP 7 MCP server readiness, access mode, FAT certificates, and loaded HW stations."""
+    return minify_json(
         {
             "access_mode": ACTIVE_ACCESS_MODE.value,
+            "tool_surface": ACTIVE_TOOL_SURFACE,
+            "code_mode": ACTIVE_CODE_MODE,
             "workspace_dir": str(WORKSPACE_DIR),
             "loaded_hw_stations": sorted(HW_STATIONS.keys()),
             "virtual_plc_blocks": sorted(VIRTUAL_PLC.blocks.keys()),
             "virtual_plc_mode": VIRTUAL_PLC.cpu_mode,
+            "fat_certificates_count": len(FAT_GATE_LEDGER.list_certificates()),
+            "rollback_transactions_count": len(DEPLOY_TX_MANAGER.list_transactions(limit=20)),
             "s7_pool": runtime_client.pool.stats(),
-        },
-        indent=2,
+        }
+    )
+
+
+@mcp.resource("s7://reference/szl-event-codes")
+def resource_s7_szl_event_codes() -> str:
+    """Siemens S7-300/S7-400 SZL 0x00A0 diagnostic buffer hex Event ID catalog (TOON-encoded)."""
+    rows = [
+        {
+            "id": f"0x{eid:04X}",
+            "sev": meta.get("severity", ""),
+            "ob": meta.get("missing_ob") or "-",
+            "name": meta.get("title", ""),
+            "fix": meta.get("remediation", ""),
+        }
+        for eid, meta in sorted(SZL_EVENT_CATALOG.items())
+    ]
+    return minify_json(
+        {
+            "szl_id": "0x00A0",
+            "count": len(rows),
+            "format": "toon",
+            "events_toon": encode_toon_table("events", rows, ["id", "sev", "ob", "name", "fix"]),
+        }
+    )
+
+
+@mcp.resource("s7://artifacts/{artifact_id}")
+def resource_s7_artifact(artifact_id: str) -> str:
+    """Read an offloaded STEP 7 MCP artifact by confined artifact_id (`art_<12hex>`)."""
+    return ARTIFACT_STORE.read_raw(artifact_id)
+
+
+@mcp.prompt()
+def s7_autonomous_project_pipeline(project_name: str = "MyS7Project", cpu_mlfb: str = "6ES7 315-2EH14-0AB0") -> str:
+    """End-to-end autonomous engineering workflow from specification to FAT-certified deployment & handover."""
+    return (
+        f"Execute the end-to-end Siemens STEP 7 Classic autonomous pipeline for '{project_name}' ({cpu_mlfb}):\n"
+        f"1. Call s7_project_scaffold(project_name='{project_name}', cpu_mlfb='{cpu_mlfb}', include_mandatory_obs=True).\n"
+        f"2. Configure central & distributed ET 200M modules with s7_hw_manage_module and symbols with s7_symbols_manage.\n"
+        f"3. Author UDT/DB/FC/FB/OB blocks via s7_block_write and verify pure LAD/FBD via s7_block_convert if required.\n"
+        f"4. Verify zero I/O or consistency defects via s7_hw_validate_and_verify_io + s7_project_build_and_check + s7_analyze_program.\n"
+        f"5. Load into headless verifier (s7_verify_load_project), inspect trace analytics (s7_verify_trace), inject OB faults "
+        f"(s7_verify_inject_fault), and pass FAT (s7_verify_run_fat) to sign the SHA-256 deploy certificate.\n"
+        f"6. Diagnose connectivity (s7_plc_diagnose_connectivity), deploy transactionally (s7_plc_deploy_program with FAT gate, "
+        f"DB preservation & auto-rollback), and export commissioning dossier via s7_generate_handover_package."
     )
 
 
 @mcp.prompt()
-def s7_new_project_wizard(project_name: str = "MyS7Project", cpu_mlfb: str = "6ES7 315-2EH14-0AB0") -> str:
-    """Guided workflow for creating a new STEP 7 Classic project, configuring the DIN rail, and testing logic."""
-    return build_prompt_new_project_wizard(project_name=project_name, cpu_mlfb=cpu_mlfb)
-
-
-@mcp.prompt()
 def s7_safe_commissioning_checklist(host: str = "192.168.0.1") -> str:
-    """Read-only commissioning audit checklist for inspecting CPU diagnostics and watch tables safely."""
-    return build_prompt_safe_commissioning(host=host)
+    """Safe commissioning workflow enforcing FAT gate, live DB actual-value preservation, and auto-rollback."""
+    return (
+        f"Commissioning checklist for physical Siemens PLC at {host}:\n"
+        f"1. Run s7_plc_diagnose_connectivity(host='{host}') and s7_plc_diagnose_faults(host='{host}').\n"
+        f"2. Run s7_plc_diff_online_offline(host='{host}', compare_mc7_hashes=True) to review exact block deltas.\n"
+        f"3. Snapshot critical live Data Blocks via s7_plc_snapshot_and_restore_db(action='migrate_preview').\n"
+        f"4. Verify SHA-256 FAT PASS certificate via s7_verify_run_fat(action='check_gate').\n"
+        f"5. Deploy via s7_plc_deploy_program(host='{host}', require_fat_pass=True, preserve_db_actual_values=True, "
+        f"enable_watchdog=True, auto_rollback_on_fault=True, confirm_live_write=True)."
+    )
 
 
 @mcp.prompt()
-def s7_convert_and_verify_lad(block_name: str = "FC1") -> str:
-    """Workflow to convert STL/AWL into 100% pure STEP 7 LAD with optimistic locking and simulation."""
-    return build_prompt_convert_and_verify_lad(block_name=block_name)
+def s7_fault_triage_playbook(host: str = "192.168.0.1") -> str:
+    """Autonomous PLC fault triage playbook from SZL 0x00A0 decode to verified fix."""
+    return (
+        f"Fault triage workflow for Siemens S7-300/S7-400 PLC at {host}:\n"
+        f"1. Call s7_plc_diagnose_faults(host='{host}') to decode SZL 0x00A0 Event IDs and missing error OBs.\n"
+        f"2. Diff online vs offline blocks with s7_plc_diff_online_offline(host='{host}').\n"
+        f"3. Reproduce the fault in headless simulation via s7_verify_load_project + s7_verify_inject_fault + s7_verify_debug.\n"
+        f"4. Patch logic or add missing OB80/OB82/OB86/OB121/OB122, run s7_project_build_and_check + s7_verify_run_fat.\n"
+        f"5. Deploy the FAT-certified fix via s7_plc_deploy_program (or roll back via s7_plc_rollback if needed)."
+    )
 
 
 @mcp.prompt()
-def s7_plcsim_automated_test(block_name: str = "OB1") -> str:
-    """Workflow for closed-loop automated simulation testing on VirtualS7PLC or S7-PLCSIM."""
-    return build_prompt_plcsim_automated_test(block_name=block_name)
+def s7_fat_verification_loop(project_name: str = "MyS7Project") -> str:
+    """Headless Verification Studio + Trace Analytics + Fault Injection + SHA-256 FAT Certification loop."""
+    return (
+        f"Automated FAT verification loop for '{project_name}':\n"
+        f"1. Call s7_verify_load_project with all project blocks, symbols, station CPU properties, and custom_fat_suite.\n"
+        f"2. Configure oscilloscope channels & trigger via s7_verify_trace(action='set_channels' / 'arm').\n"
+        f"3. Step cycles & verify network coverage via s7_verify_debug(action='step_scan' / 'read_coverage') and "
+        f"force edge cases via s7_verify_io_and_force(action='force_set').\n"
+        f"4. Analyze waveform metrics & chatter via s7_verify_trace(action='analyze').\n"
+        f"5. Execute isolated-clone FAT & issue SHA-256 deploy certificate via s7_verify_run_fat(action='run')."
+    )
+
+
+
+# ============================================================================
+# 8D. PRODUCTION-GRADE TOKEN-EFFICIENT GATEWAY, PIPELINE & SURFACE FACTORY
+# ============================================================================
+
+def _collect_direct_tools(server_obj: Any) -> Dict[str, Tuple[Callable[..., Any], Any]]:
+    """Extract all 40 underlying STEP 7 Classic tools registered on the base server."""
+    found: Dict[str, Tuple[Callable[..., Any], Any]] = {}
+    tool_mgr = getattr(server_obj, "_tool_manager", None)
+    if tool_mgr is not None and hasattr(tool_mgr, "list_tools"):
+        for t in tool_mgr.list_tools():
+            fn = getattr(t, "fn", None)
+            if fn is not None:
+                found[t.name] = (fn, getattr(t, "annotations", None))
+    else:
+        for name, meta in getattr(server_obj, "_tools", {}).items():
+            fn = meta.get("fn") if isinstance(meta, dict) else getattr(meta, "fn", None)
+            ann = meta.get("annotations") if isinstance(meta, dict) else getattr(meta, "annotations", None)
+            if fn is not None:
+                found[name] = (fn, ann)
+    return found
+
+
+DIRECT_MCP = mcp
+_DIRECT_TOOLS_MAP = _collect_direct_tools(DIRECT_MCP)
+
+# Tighten docstrings on the 40 underlying tools for compact `--surface direct` schema footprint
+for _tname, (_tfn, _tann) in _DIRECT_TOOLS_MAP.items():
+    _compact_doc = COMPACT_TOOL_DESCRIPTIONS.get(_tname)
+    if _compact_doc:
+        _tfn.__doc__ = _compact_doc
+        if hasattr(DIRECT_MCP, "_tool_manager"):
+            _tm = DIRECT_MCP._tool_manager
+            _tmap = getattr(_tm, "_tools", {})
+            if _tname in _tmap and hasattr(_tmap[_tname], "description"):
+                _tmap[_tname].description = _compact_doc
+
+TOOL_CATALOG = ToolCatalogRegistry(_DIRECT_TOOLS_MAP)
+
+
+def s7_discover(
+    query: str = "",
+    category: Optional[str] = None,
+    tools: Optional[List[str]] = None,
+    detail: str = "compact",
+    limit: int = 15,
+) -> str:
+    """Search 40 STEP 7 tools at 3 tiers (detail='names'|'compact'|'schema' + example)."""
+    res = TOOL_CATALOG.discover(query=query, category=category, tools=tools, detail=detail, limit=limit)
+    return _mcp_json(res, tool_name="s7_discover")
+
+
+def s7_call(
+    tool: str,
+    args: Optional[Dict[str, Any]] = None,
+    fields: Optional[List[str]] = None,
+    format: str = "auto",
+    max_bytes: Optional[int] = None,
+) -> str:
+    """Invoke any STEP 7 tool by name with optional field projection, format ('auto'|'json'|'toon'), and 4KB cap."""
+    raw = TOOL_CATALOG.invoke_raw(tool, args or {})
+    return _mcp_json(raw, tool_name=tool, max_bytes=max_bytes, format_mode=format, fields=fields)
+
+
+def s7_pipeline(
+    steps: List[Dict[str, Any]],
+    return_mode: str = "summary",
+    format: str = "auto",
+    max_bytes: Optional[int] = None,
+) -> str:
+    """Run multi-step STEP 7 workflows server-side in 1 turn using $step_id.field refs and halt-on-error."""
+    res = execute_pipeline(
+        TOOL_CATALOG,
+        steps=steps,
+        return_mode=return_mode,
+        artifact_store=ARTIFACT_STORE,
+    )
+    return _mcp_json(res, tool_name="s7_pipeline", max_bytes=max_bytes, format_mode=format)
+
+
+def s7_artifact(
+    action: str = "info",
+    artifact_id: Optional[str] = None,
+    offset: int = 0,
+    limit: int = 1200,
+    pattern: Optional[str] = None,
+    path: Optional[str] = None,
+    context_lines: int = 0,
+) -> str:
+    """Inspect offloaded >4KB artifacts safely (action='list'|'info'|'slice'|'grep'|'jq')."""
+    act = (action or "info").strip().lower()
+    try:
+        if act == "list":
+            rows = ARTIFACT_STORE.list_artifacts(limit=limit if limit <= 100 else 20)
+            return _mcp_json(
+                {"ok": True, "count": len(rows), "artifacts_toon": encode_toon_table("artifacts", rows, ["id", "tool", "bytes", "tok", "lines"])},
+                tool_name="s7_artifact",
+            )
+        if not artifact_id:
+            return minify_json({"ok": False, "error": "artifact_id is required (format: art_<12hex>)."})
+        if act == "info":
+            return _mcp_json({"ok": True, **ARTIFACT_STORE.info(artifact_id)}, tool_name="s7_artifact")
+        if act == "slice":
+            return _mcp_json(ARTIFACT_STORE.slice_content(artifact_id, offset=offset, limit=limit), tool_name="s7_artifact")
+        if act == "grep":
+            return _mcp_json(
+                ARTIFACT_STORE.grep(artifact_id, pattern=pattern or "", context_lines=context_lines),
+                tool_name="s7_artifact",
+            )
+        if act == "jq":
+            return _mcp_json(ARTIFACT_STORE.jq(artifact_id, path=path or ""), tool_name="s7_artifact")
+        return minify_json({"ok": False, "error": f"Unsupported action '{act}'. Use list|info|slice|grep|jq."})
+    except Exception as exc:
+        return minify_json({"ok": False, "error": str(exc)})
+
+
+def s7_code_exec(
+    code: str,
+    timeout_seconds: float = 10.0,
+    max_bytes: Optional[int] = None,
+) -> str:
+    """Run opt-in AST-sandboxed Python against `s7.call(tool, **kw)` and assign output to `result`."""
+    if not ACTIVE_CODE_MODE:
+        return minify_json(
+            {
+                "ok": False,
+                "failure_category": FailureCategory.ACCESS_DENIED.value,
+                "error": "Python Code Mode is disabled. Start server with --enable-code-mode or S7_MCP_CODE_MODE=true.",
+            }
+        )
+    res = execute_code_mode(
+        TOOL_CATALOG,
+        code=code,
+        artifact_store=ARTIFACT_STORE,
+        timeout_seconds=timeout_seconds,
+    )
+    return _mcp_json(res, tool_name="s7_code_exec", max_bytes=max_bytes)
+
+
+def _register_resources_and_prompts(server: Any) -> None:
+    """Attach the 5 MCP resources and 4 MCP prompts to any constructed static surface."""
+    server.resource("s7://catalog/modules")(resource_s7_catalog)
+    server.resource("s7://reference/iec-61131-3")(resource_s7_iec_reference)
+    server.resource("s7://workspace/status")(resource_s7_workspace_status)
+    server.resource("s7://reference/szl-event-codes")(resource_s7_szl_event_codes)
+    server.resource("s7://artifacts/{artifact_id}")(resource_s7_artifact)
+    server.prompt()(s7_autonomous_project_pipeline)
+    server.prompt()(s7_safe_commissioning_checklist)
+    server.prompt()(s7_fault_triage_playbook)
+    server.prompt()(s7_fat_verification_loop)
+
+
+def create_mcp_server(
+    surface: str = "gateway",
+    enable_code_mode: bool = False,
+) -> Any:
+    """Construct a 100% static, prompt-cache-safe FastMCP server for the chosen tool surface.
+
+    Surfaces:
+      - `gateway` (default): 4 static meta-tools (~750 tokens, ~94% upfront schema reduction).
+        When `enable_code_mode=True`, adds static 5th tool `s7_code_exec`.
+      - `direct`: all 40 compressed orthogonal STEP 7 tools (<5,000 tokens).
+      - `profile:authoring` | `profile:verify` | `profile:commissioning`: static role slices.
+    """
+    surf = (surface or "gateway").strip().lower()
+    if surf == "gateway":
+        instructions = (
+            "Siemens STEP 7 Classic MCP (static gateway). Discover tools via s7_discover, run single "
+            "tools via s7_call, chain multi-step workflows in 1 turn via s7_pipeline, and inspect >4KB "
+            "offloaded outputs via s7_artifact."
+        )
+        srv = FastMCP("simatic-s7-classic", instructions=instructions)
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Discover STEP 7 Tools"))(s7_discover)
+        srv.tool(annotations=make_tool_annotations(read_only=False, title="Invoke STEP 7 Tool"))(s7_call)
+        srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Multi-Step STEP 7 Pipeline"))(s7_pipeline)
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(s7_artifact)
+        if enable_code_mode:
+            srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Sandboxed STEP 7 Code Mode"))(s7_code_exec)
+        _register_resources_and_prompts(srv)
+        return srv
+
+    if surf == "direct":
+        srv = FastMCP(
+            "simatic-s7-classic",
+            instructions="Siemens STEP 7 Classic MCP (direct 40-tool surface, compact schemas, 4KB artifact governor).",
+        )
+        for name, (fn, ann) in sorted(_DIRECT_TOOLS_MAP.items()):
+            srv.tool(annotations=ann)(fn)
+        _register_resources_and_prompts(srv)
+        return srv
+
+    if surf.startswith("profile:"):
+        profile_name = surf.split(":", 1)[1].strip()
+        if profile_name not in ROLE_PROFILES:
+            raise ValueError(f"Unknown profile '{profile_name}'. Choose from: {', '.join(sorted(ROLE_PROFILES))}.")
+        srv = FastMCP(
+            f"simatic-s7-classic-{profile_name}",
+            instructions=f"Siemens STEP 7 Classic MCP (static '{profile_name}' role profile).",
+        )
+        for name in ROLE_PROFILES[profile_name]:
+            if name in _DIRECT_TOOLS_MAP:
+                fn, ann = _DIRECT_TOOLS_MAP[name]
+                srv.tool(annotations=ann)(fn)
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(s7_artifact)
+        _register_resources_and_prompts(srv)
+        return srv
+
+    raise ValueError(
+        f"Unsupported surface '{surface}'. Use 'gateway', 'direct', or 'profile:authoring|verify|commissioning'."
+    )
+
+
+def run_token_audit() -> Dict[str, Any]:
+    """Benchmark exact `tools/list` and E2E workflow token footprints across all surfaces."""
+    gw = measure_surface_tokens(create_mcp_server("gateway", False), compressed_schema=True)
+    gw_cm = measure_surface_tokens(create_mcp_server("gateway", True), compressed_schema=True)
+    direct = measure_surface_tokens(create_mcp_server("direct", False), compressed_schema=True)
+    profiles = {
+        p: measure_surface_tokens(create_mcp_server(f"profile:{p}", False), compressed_schema=True)
+        for p in sorted(ROLE_PROFILES)
+    }
+    legacy_baseline_tokens = 13651
+    gw_reduction_pct = round((1.0 - gw["est_tokens"] / legacy_baseline_tokens) * 100.0, 1)
+    direct_reduction_pct = round((1.0 - direct["est_tokens"] / legacy_baseline_tokens) * 100.0, 1)
+
+    res_cat = resource_s7_catalog()
+    res_szl = resource_s7_szl_event_codes()
+    res_iec = resource_s7_iec_reference()
+
+    return {
+        "ok": True,
+        "legacy_40tool_unoptimized_tokens": legacy_baseline_tokens,
+        "surfaces": {
+            "gateway": {
+                "tools": gw["tool_count"],
+                "params": gw["param_count"],
+                "chars": gw["total_chars"],
+                "est_tokens": gw["est_tokens"],
+                "reduction_vs_legacy_pct": gw_reduction_pct,
+                "prompt_cache_static": True,
+            },
+            "gateway_plus_code_mode": {
+                "tools": gw_cm["tool_count"],
+                "params": gw_cm["param_count"],
+                "chars": gw_cm["total_chars"],
+                "est_tokens": gw_cm["est_tokens"],
+                "prompt_cache_static": True,
+            },
+            "direct": {
+                "tools": direct["tool_count"],
+                "params": direct["param_count"],
+                "chars": direct["total_chars"],
+                "est_tokens": direct["est_tokens"],
+                "reduction_vs_legacy_pct": direct_reduction_pct,
+                "prompt_cache_static": True,
+            },
+            "profiles": {
+                k: {"tools": v["tool_count"], "chars": v["total_chars"], "est_tokens": v["est_tokens"]}
+                for k, v in profiles.items()
+            },
+        },
+        "resources_tokens": {
+            "s7://catalog/modules": estimate_tokens(res_cat),
+            "s7://reference/szl-event-codes": estimate_tokens(res_szl),
+            "s7://reference/iec-61131-3": estimate_tokens(res_iec),
+        },
+        "response_cap_bytes": ACTIVE_MAX_RESPONSE_BYTES,
+        "response_format": ACTIVE_RESPONSE_FORMAT,
+    }
+
+
+# Bind module-level default `mcp` to the static prompt-cache-safe surface (default: 4-tool gateway)
+mcp = create_mcp_server(surface=ACTIVE_TOOL_SURFACE, enable_code_mode=ACTIVE_CODE_MODE)
 
 
 # ============================================================================
@@ -11444,9 +14280,11 @@ def s7_plcsim_automated_test(block_name: str = "OB1") -> str:
 # ============================================================================
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    global ACTIVE_TOOL_SURFACE, ACTIVE_CODE_MODE, ACTIVE_RESPONSE_FORMAT, ACTIVE_MAX_RESPONSE_BYTES, mcp
+
     parser = argparse.ArgumentParser(
         prog="simatic-s7-mcp",
-        description="Production-grade Siemens SIMATIC STEP 7 Classic MCP Server (VS Code, Antigravity, Codex, Claude Code).",
+        description="Production-grade, token-optimized Siemens SIMATIC STEP 7 Classic MCP Server.",
     )
     parser.add_argument(
         "--mode",
@@ -11454,28 +14292,202 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Access posture override (precedence: CLI > S7_MCP_MODE > read-write).",
     )
+    parser.add_argument(
+        "--surface",
+        default=None,
+        help="Static tool surface: gateway (default, 4 tools), direct (40 tools), or profile:authoring|verify|commissioning.",
+    )
+    parser.add_argument(
+        "--enable-code-mode",
+        action="store_true",
+        default=None,
+        help="Opt-in AST-sandboxed Python Code Mode tool (s7_code_exec) in gateway surface.",
+    )
+    parser.add_argument(
+        "--response-format",
+        choices=["auto", "json", "toon"],
+        default=None,
+        help="Wire response encoding: auto (minified JSON + TOON tables), json, or toon.",
+    )
+    parser.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=None,
+        help="Hard response byte cap before lossless disk artifact offloading (default: 4096).",
+    )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("doctor", help="Run readiness & environment diagnostics.")
+    sub.add_parser("token-audit", help="Benchmark exact MCP tools/list & resource token costs across surfaces.")
     p_init = sub.add_parser("init-client", help="Generate drop-in MCP config for VS Code, Antigravity, Codex, or Claude Code.")
     p_init.add_argument("--client", choices=["vscode", "antigravity", "codex", "claude", "all"], default="all")
     p_init.add_argument("--writes-enabled", action="store_true", default=False)
 
+    # Out-of-band Senior PLC Engineer CLI subcommands (NEVER exposed as MCP tools!)
+    p_pol = sub.add_parser("safety-policy-init", help="Create an engineer-owned Plant Safety Policy template and print its SHA-256 pin.")
+    p_pol.add_argument("--output", default=str(WORKSPACE_DIR / "safety_policy.json"))
+    p_pol.add_argument("--plant-name", default="SIMATIC-Plant-Line-01")
+    p_pol.add_argument("--vendor", default="siemens_s7_classic")
+    p_pol.add_argument("--host", default="192.168.0.10")
+    p_pol.add_argument("--port", type=int, default=102)
+
+    p_app = sub.add_parser("approve-change", help="Out-of-band Senior Engineer sign-off: mint a single-use cryptographic Approval Ticket.")
+    p_app.add_argument("--request", required=True, help="Staged change_request_id (cr_<12hex>).")
+    p_app.add_argument("--approver", required=True, help="Senior PLC Engineer identity (e.g., 'J.Mueller').")
+    p_app.add_argument("--reason", required=True, help="Engineering review rationale.")
+    p_app.add_argument("--ttl-minutes", type=int, default=None, help="Ticket validity window in minutes (default: policy TTL).")
+    p_app.add_argument("--scope", choices=["deploy", "write", "any"], default="deploy")
+
+    p_rej = sub.add_parser("reject-change", help="Out-of-band Senior Engineer rejection or ticket revocation.")
+    p_rej.add_argument("--request", default=None, help="change_request_id to reject.")
+    p_rej.add_argument("--ticket-id", default=None, help="Optional ticket_id to revoke immediately.")
+    p_rej.add_argument("--approver", required=True, help="Senior PLC Engineer identity.")
+    p_rej.add_argument("--reason", required=True, help="Rejection or revocation rationale.")
+
+    p_aud = sub.add_parser("audit-verify", help="Verify hash-chained IEC 62443 audit ledger integrity.")
+    p_aud.add_argument("--log-path", default=None, help="Optional path to audit.jsonl.")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.mode:
         set_access_mode(args.mode)
+    if args.surface:
+        ACTIVE_TOOL_SURFACE = args.surface.strip().lower()
+    if args.enable_code_mode is True:
+        ACTIVE_CODE_MODE = True
+    if args.response_format:
+        ACTIVE_RESPONSE_FORMAT = args.response_format.strip().lower()
+    if args.max_response_bytes is not None:
+        ACTIVE_MAX_RESPONSE_BYTES = max(512, int(args.max_response_bytes))
 
     if args.command == "doctor":
         print(s7_doctor())
         return 0
 
-    if args.command == "init-client":
-        print(s7_generate_client_config(client=args.client, mode=ACTIVE_ACCESS_MODE.value, writes_enabled=args.writes_enabled))
+    if args.command == "token-audit":
+        print(json.dumps(run_token_audit(), indent=2))
         return 0
 
+    if args.command == "init-client":
+        print(
+            s7_generate_client_config(
+                client=args.client,
+                mode=ACTIVE_ACCESS_MODE.value,
+                writes_enabled=args.writes_enabled,
+                surface=ACTIVE_TOOL_SURFACE,
+                enable_code_mode=ACTIVE_CODE_MODE,
+            )
+        )
+        return 0
+
+    if args.command == "safety-policy-init":
+        out_p = Path(args.output).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tpl = create_default_plant_policy(
+            plant_name=args.plant_name,
+            vendor=args.vendor,
+            production_host=args.host,
+            production_port=args.port,
+        )
+        raw_txt = canonical_json(tpl) + "\n"
+        out_p.write_text(raw_txt, encoding="utf-8")
+        sha = hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()
+        print(
+            minify_json({
+                "ok": True,
+                "policy_path": str(out_p),
+                "policy_sha256": sha,
+                "env_pin": f"S7_SAFETY_POLICY_PATH={out_p} S7_SAFETY_POLICY_SHA256={sha}",
+            })
+        )
+        return 0
+
+    if args.command == "approve-change":
+        try:
+            rec = SAFETY_GATE.cr_store.load(args.request)
+            if not rec.get("safety_gate_passed"):
+                print(
+                    minify_json({
+                        "ok": False,
+                        "error": f"Change request '{args.request}' FAILED automated safety gates and cannot be approved.",
+                    })
+                )
+                return 2
+            ttl = args.ttl_minutes if args.ttl_minutes is not None else SAFETY_GATE.policy.approval_ttl_minutes
+            issued = SAFETY_GATE.ticket_manager.issue_ticket(
+                change_request_id=rec["change_request_id"],
+                project_fingerprint=rec["project_fingerprint"],
+                target=rec["target"],
+                block_hashes=rec.get("block_hashes") or {},
+                approver_id=args.approver,
+                reason=args.reason,
+                ttl_minutes=ttl,
+                scope=args.scope,
+            )
+            SAFETY_GATE.cr_store.record_decision(
+                rec["change_request_id"],
+                status="APPROVED_BY_ENGINEER",
+                approver=args.approver,
+                reason=args.reason,
+                ticket_id=issued["ticket_id"],
+            )
+            AUDIT_LOGGER.record(
+                tool="cli:approve-change",
+                action="human_approval_issued",
+                target=rec["target"],
+                content_hash=rec["project_fingerprint"],
+                actor=args.approver,
+                success=True,
+                status="APPROVED_BY_ENGINEER",
+                details={"change_request_id": rec["change_request_id"], "ticket_id": issued["ticket_id"], "reason": args.reason},
+            )
+            print(minify_json({"ok": True, **issued}))
+            return 0
+        except Exception as exc:
+            print(minify_json({"ok": False, "error": str(exc)}))
+            return 1
+
+    if args.command == "reject-change":
+        try:
+            out_res: Dict[str, Any] = {"ok": True}
+            if args.request:
+                rec = SAFETY_GATE.cr_store.record_decision(
+                    args.request,
+                    status="REJECTED_BY_ENGINEER",
+                    approver=args.approver,
+                    reason=args.reason,
+                )
+                out_res["change_request_id"] = args.request
+                out_res["status"] = rec["status"]
+            if args.ticket_id:
+                out_res["revocation"] = SAFETY_GATE.ticket_manager.revoke_ticket(
+                    args.ticket_id, actor=args.approver, reason=args.reason
+                )
+            AUDIT_LOGGER.record(
+                tool="cli:reject-change",
+                action="human_rejection",
+                target=args.request or args.ticket_id,
+                actor=args.approver,
+                success=True,
+                status="REJECTED_BY_ENGINEER",
+                details={"request": args.request, "ticket_id": args.ticket_id, "reason": args.reason},
+            )
+            print(minify_json(out_res))
+            return 0
+        except Exception as exc:
+            print(minify_json({"ok": False, "error": str(exc)}))
+            return 1
+
+    if args.command == "audit-verify":
+        target_log = Path(args.log_path).expanduser() if args.log_path else AUDIT_LOGGER.log_path
+        res = AuditLogger.verify_chain(target_log)
+        print(minify_json(res))
+        return 0 if res.get("valid") else 2
+
+    mcp = create_mcp_server(surface=ACTIVE_TOOL_SURFACE, enable_code_mode=ACTIVE_CODE_MODE)
     mcp.run()
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

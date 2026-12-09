@@ -1,4 +1,4 @@
 {
   "name": "SIMATIC STEP 7 Classic MCP Server",
-  "description": "Production-grade Model Context Protocol (MCP) server for Siemens SIMATIC Manager / STEP 7 Classic (S7-300, S7-400, WinAC) with full IEC 61131-3 programming, DIN-rail hardware configuration, S7-PLCSIM simulation, live S7comm monitoring, and sub-15ms 32-bit COM automation."
+  "description": "Pure Python, headless end-to-end autonomous Model Context Protocol (MCP) server for Siemens SIMATIC Manager / STEP 7 Classic (S7-300, S7-400, ET 200M, WinAC) with 40 orthogonal AI-agent tools: hardware & distributed I/O contract verification, multi-block consistency builds, headless verification studio with SHA-256 FAT gate, live DB actual-value migration, post-deploy watchdog auto-rollback, SZL 0x00A0 fault triage, and sub-15ms 32-bit COM/PLCSIM automation."
 }

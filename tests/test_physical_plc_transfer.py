@@ -375,6 +375,7 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
                     stop_cpu_for_download=True,
                     copy_ram_to_rom=True,
                     verify_online=True,
+                    require_fat_pass=False,
                     confirm_live_write=True,
                 )
             )
@@ -449,6 +450,7 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
                     host="127.0.0.1",
                     port=self.port,
                     mc7_file_path=del_res["backup"]["backup_file"],
+                    require_fat_pass=False,
                     confirm_live_write=True,
                 )
             )
@@ -485,6 +487,7 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
                     {"name": "FlowSetpoint", "type": "REAL", "initial": 84.5},
                 ],
                 backup_before_overwrite=False,
+                require_fat_pass=False,
                 confirm_live_write=True,
             )
         )
@@ -532,12 +535,13 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
     def test_new_tools_registered_with_annotations(self) -> None:
         expected = {
             "s7_plc_diagnose_connectivity",
+            "s7_plc_diagnose_faults",
             "s7_plc_deploy_program",
-            "s7_plc_upload_block",
-            "s7_plc_delete_block",
-            "s7_plc_copy_ram_to_rom",
+            "s7_plc_block_ops",
+            "s7_plc_rollback",
+            "s7_plc_snapshot_and_restore_db",
         }
-        tool_mgr = getattr(srv.mcp, "_tool_manager", None)
+        tool_mgr = getattr(srv.DIRECT_MCP, "_tool_manager", None)
         if tool_mgr is not None and hasattr(tool_mgr, "list_tools"):
             tools_by_name = {t.name: t for t in tool_mgr.list_tools()}
             for name in expected:
@@ -545,7 +549,7 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
                 ann = getattr(tools_by_name[name], "annotations", None)
                 self.assertIsNotNone(ann, f"Missing ToolAnnotations on {name}")
         else:
-            tools_map = getattr(srv.mcp, "_tools", {})
+            tools_map = getattr(srv.DIRECT_MCP, "_tools", {})
             for name in expected:
                 self.assertIn(name, tools_map)
                 self.assertIsNotNone(tools_map[name].get("annotations"), f"Missing ToolAnnotations on {name}")
@@ -554,17 +558,18 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
     def test_all_mcp_tools_have_evaluated_non_string_annotations(self) -> None:
         import inspect
 
-        # Every MCP tool (including @serialized_gui-wrapped tools) must expose real evaluated
-        # Python types in inspect.signature(..., eval_str=True) so FastMCP + Pydantic v2
-        # never crash with PydanticUndefinedAnnotation during schema creation.
-        tool_mgr = getattr(srv.mcp, "_tool_manager", None)
-        if tool_mgr is not None and hasattr(tool_mgr, "list_tools"):
-            tool_names = [t.name for t in tool_mgr.list_tools()]
-        else:
-            tool_names = list(getattr(srv.mcp, "_tools", {}).keys())
-        self.assertGreaterEqual(len(tool_names), 75)
+        # Every MCP tool across both the 40-tool DIRECT_MCP and 4-tool gateway must expose real
+        # evaluated Python types so FastMCP + Pydantic v2 never crash during schema creation.
+        all_names = set()
+        for server_obj in (srv.DIRECT_MCP, srv.mcp):
+            tool_mgr = getattr(server_obj, "_tool_manager", None)
+            if tool_mgr is not None and hasattr(tool_mgr, "list_tools"):
+                all_names.update(t.name for t in tool_mgr.list_tools())
+            else:
+                all_names.update(getattr(server_obj, "_tools", {}).keys())
+        self.assertEqual(len(all_names), 47)
 
-        for name in tool_names:
+        for name in sorted(all_names):
             fn = getattr(srv, name)
             sig = inspect.signature(fn, eval_str=True)
             for pname, param in sig.parameters.items():
@@ -772,6 +777,7 @@ class TestPreUploadConnectivityDiagnostics(unittest.TestCase):
                 db_number=91,
                 db_byte_size=16,
                 preflight_check=True,
+                require_fat_pass=False,
                 timeout_s=1.0,
                 confirm_live_write=True,
             )
