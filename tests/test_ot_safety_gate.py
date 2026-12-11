@@ -916,6 +916,26 @@ class TestHardenedEd25519SQLiteBackdoorsAndLoweredIR(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_cli_safety_policy_init_writes_valid_pinned_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "plant_policy.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = srv.main([
+                    "safety-policy-init",
+                    "--output", str(out_path),
+                    "--plant-name", "CI-Plant",
+                    "--host", "10.0.0.5",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(out_path.is_file())
+            raw_txt = out_path.read_text(encoding="utf-8")
+            self.assertEqual(hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(), payload["policy_sha256"])
+            doc = json.loads(raw_txt)
+            self.assertEqual(doc["plant_name"], "CI-Plant")
+
 
 if __name__ == "__main__":
     unittest.main()

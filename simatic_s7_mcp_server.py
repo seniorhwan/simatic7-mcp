@@ -107,10 +107,7 @@ from simatic_s7_mcp import (
     build_catalog_resource_text,
     build_db_mc7_block,
     build_iec_reference_resource_text,
-    build_prompt_convert_and_verify_lad,
-    build_prompt_new_project_wizard,
-    build_prompt_plcsim_automated_test,
-    build_prompt_safe_commissioning,
+    canonical_json,
     compile_scl_via_cli,
     CpuProperties,
     DeployTransactionManager,
@@ -157,12 +154,12 @@ from simatic_s7_mcp import (
     measure_surface_tokens,
     minify_json,
     OTSafetyGate,
-    PlantSafetyPolicy,
     create_default_plant_policy,
     ed25519_keygen,
     evaluate_safe_state_interlocks,
     render_human_review_dossier,
     run_shadow_replay,
+    run_zero_hardware_demo,
 )
 
 # Ensure standard I/O encoding is UTF-8 for MCP stdio transport
@@ -5847,9 +5844,12 @@ class S7RuntimeClient:
         })
 
         read_ready = bool(res.get("ok"))
-        upload_ready = read_ready and guardrails_ok
-        if not upload_ready:
+        classic_blocks_ok = bool(res.get("classic_block_transfer_supported", read_ready))
+        upload_ready = read_ready and classic_blocks_ok and guardrails_ok
+        if not read_ready:
             verdict = "BLOCKED"
+        elif not upload_ready:
+            verdict = "DEGRADED" if (not classic_blocks_ok and guardrails_ok) else "BLOCKED"
         elif warnings:
             verdict = "DEGRADED"
         else:
@@ -5860,6 +5860,9 @@ class S7RuntimeClient:
             "read_ready": read_ready,
             "upload_ready": upload_ready,
             "readiness_verdict": verdict,
+            "plc_family_hint": res.get("plc_family_hint"),
+            "classic_block_transfer_supported": classic_blocks_ok,
+            "put_get_tag_access_supported": bool(res.get("put_get_tag_access_supported", read_ready)),
             "transport": "s7comm_iso_tcp",
             "host": host,
             "resolved_ip": res.get("resolved_ip"),
@@ -14480,6 +14483,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Hard response byte cap before lossless disk artifact offloading (default: 4096).",
     )
     sub = parser.add_subparsers(dest="command")
+    p_demo = sub.add_parser(
+        "demo",
+        help="Run the 60-second zero-hardware industrial safety & Virtual PLC interactive demo.",
+    )
+    p_demo.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON summary.")
+    p_demo.add_argument("--no-color", action="store_true", default=False, help="Disable ANSI terminal colors.")
     sub.add_parser("doctor", help="Run readiness & environment diagnostics.")
     sub.add_parser("token-audit", help="Benchmark exact MCP tools/list & resource token costs across surfaces.")
     p_init = sub.add_parser("init-client", help="Generate drop-in MCP config for VS Code, Antigravity, Codex, or Claude Code.")
@@ -14530,6 +14539,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ACTIVE_RESPONSE_FORMAT = args.response_format.strip().lower()
     if args.max_response_bytes is not None:
         ACTIVE_MAX_RESPONSE_BYTES = max(512, int(args.max_response_bytes))
+
+    if args.command == "demo":
+        res = run_zero_hardware_demo(as_json=bool(args.json), use_color=not bool(args.no_color))
+        return 0 if res.get("ok") else 1
 
     if args.command == "doctor":
         print(s7_doctor())

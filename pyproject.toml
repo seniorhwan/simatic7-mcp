@@ -4,16 +4,57 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simatic-s7-classic-mcp"
-version = "3.1.0"
-description = "Pure Python, ultra-low-token autonomous Siemens SIMATIC STEP 7 Classic (V5.x) MCP Server (static 4-tool Progressive Gateway + 40 orthogonal tools) for VS Code, Google Antigravity, OpenAI Codex, and Claude Code"
+version = "3.2.0"
+description = "Safety-gated, pure-Python MCP server for Siemens S7-300/400 (STEP 7 Classic), S7-1200/1500 (S7comm PUT/GET), and built-in Virtual PLC with Ed25519 human sign-off, shadow replay, and IEC 62443 audit ledger"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["siemens", "simatic", "step7", "s7-300", "s7-400", "plc", "mcp", "plcsim", "iec-61131-3"]
+authors = [
+    { name = "seniorhwan" },
+]
+keywords = [
+    "siemens",
+    "simatic",
+    "step7",
+    "s7-300",
+    "s7-400",
+    "s7-1200",
+    "s7-1500",
+    "s7comm",
+    "plc",
+    "mcp",
+    "model-context-protocol",
+    "plcsim",
+    "iec-61131-3",
+    "iec-62443",
+    "industrial-automation",
+    "ot-security",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Hardware",
+    "Topic :: Security",
+]
 dependencies = [
     "mcp>=1.6.0,<2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/seniorhwan/simatic7-mcp"
+Repository = "https://github.com/seniorhwan/simatic7-mcp"
+Issues = "https://github.com/seniorhwan/simatic7-mcp/issues"
+Changelog = "https://github.com/seniorhwan/simatic7-mcp/blob/main/CHANGELOG.md"
+Security = "https://github.com/seniorhwan/simatic7-mcp/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 windows = [
@@ -23,9 +64,12 @@ windows = [
 dev = [
     "pytest>=8.0",
     "flake8>=7.0",
+    "build>=1.2",
+    "twine>=5.0",
 ]
 
 [project.scripts]
+simatic-s7-classic-mcp = "simatic_s7_mcp_server:main"
 simatic-s7-mcp = "simatic_s7_mcp_server:main"
 
 [tool.setuptools]

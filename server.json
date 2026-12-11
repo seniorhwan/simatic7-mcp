@@ -1,0 +1,43 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.seniorhwan/simatic7-mcp",
+  "description": "Safety-gated pure-Python MCP server for Siemens S7-300/400 (STEP 7 Classic), S7-1200/1500 (S7comm PUT/GET), and built-in Virtual PLC with Ed25519 human sign-off and IEC 62443 audit ledger.",
+  "repository": {
+    "url": "https://github.com/seniorhwan/simatic7-mcp",
+    "source": "github"
+  },
+  "version": "3.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "simatic-s7-classic-mcp",
+      "version": "3.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--mode",
+          "value": "read-only",
+          "description": "Access posture: read-only (safe default), read-write (offline staging), or full (requires S7_WRITES_ENABLED=true and Ed25519 approval ticket)."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "S7_WRITES_ENABLED",
+          "description": "Must be set to 'true' alongside --mode full and a valid human approval ticket before any live PLC actuation.",
+          "isRequired": false,
+          "default": "false",
+          "isSecret": false
+        },
+        {
+          "name": "S7_APPROVAL_PUBLIC_KEY",
+          "description": "Ed25519 public key (from `simatic-s7-mcp safety-keygen`) used by the MCP server to verify out-of-band Senior PLC Engineer approval tickets.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      mode:
+        type: string
+        enum: ["read-only", "read-write", "full"]
+        default: "read-only"
+        description: "MCP server access posture (read-only is safest for exploration and live diagnostics)."
+      surface:
+        type: string
+        enum: ["gateway", "direct", "profile:authoring", "profile:verify", "profile:commissioning"]
+        default: "gateway"
+        description: "Static tool surface (default 4-tool gateway uses ~396 tokens)."
+      writesEnabled:
+        type: boolean
+        default: false
+        description: "Allow live PLC writes (still requires mode='full', confirm_live_write=true, and Ed25519 engineer approval ticket)."
+  commandFunction: |-
+    (config) => ({
+      command: "uvx",
+      args: [
+        "simatic-s7-classic-mcp",
+        "--mode",
+        config.mode || "read-only",
+        "--surface",
+        config.surface || "gateway"
+      ],
+      env: {
+        S7_WRITES_ENABLED: config.writesEnabled ? "true" : "false"
+      }
+    })

@@ -511,9 +511,130 @@ S7_ERROR_DESCRIPTIONS: Dict[int, str] = {
 }
 
 
+S7_ITEM_RETURN_CODES: Dict[int, str] = {
+    0xFF: "OK",
+    0x00: "Reserved / unspecified item error",
+    0x01: "Hardware fault on PLC module",
+    0x03: (
+        "Access not allowed (0x03) — on S7-1200/S7-1500 verify TIA Portal "
+        "'Protection & Security -> Permit access with PUT/GET communication from remote partner'"
+    ),
+    0x05: (
+        "Address out of range (0x05) — on S7-1200/S7-1500 verify the DB exists AND "
+        "'Optimized block access' is unchecked in DB properties"
+    ),
+    0x06: "Data type not supported by PLC",
+    0x07: "Data type size mismatch",
+    0x0A: (
+        "Object does not exist (0x0A) — verify DB number is loaded on PLC and (for S7-1200/S7-1500) "
+        "'Optimized block access' is disabled"
+    ),
+}
+
+S7_PLC_PROFILES: Dict[str, Dict[str, Any]] = {
+    "S7-300": {
+        "family": "S7-300",
+        "default_rack": 0,
+        "default_slot": 2,
+        "tsap_order": ("PG", "OP", "S7_BASIC"),
+        "max_pdu": 480,
+        "supports_put_get_tags": True,
+        "supports_classic_mc7_blocks": True,
+        "supports_szl_diagnostics": True,
+        "notes": "Full STEP 7 Classic offline + online S7comm (tags, SZL 0x00A0, MC7 block upload/download, watchdog rollback).",
+    },
+    "S7-400": {
+        "family": "S7-400",
+        "default_rack": 0,
+        "default_slot": 3,
+        "tsap_order": ("PG", "OP", "S7_BASIC"),
+        "max_pdu": 480,
+        "supports_put_get_tags": True,
+        "supports_classic_mc7_blocks": True,
+        "supports_szl_diagnostics": True,
+        "notes": "Full STEP 7 Classic offline + online S7comm (CPU slot is typically 2 or 3 depending on power supply width).",
+    },
+    "S7-1200": {
+        "family": "S7-1200",
+        "default_rack": 0,
+        "default_slot": 1,
+        "tsap_order": ("S7_BASIC", "OP", "PG"),
+        "max_pdu": 960,
+        "supports_put_get_tags": True,
+        "supports_classic_mc7_blocks": False,
+        "supports_szl_diagnostics": False,
+        "notes": (
+            "Online S7comm PUT/GET support (rack 0, slot 1): live tag read/write, watch tables, historian, "
+            "shadow replay, and OT safety gates. Requires 'Permit access with PUT/GET' enabled in TIA Portal "
+            "and non-optimized DBs. Block download uses TIA Portal / S7commPlus."
+        ),
+    },
+    "S7-1500": {
+        "family": "S7-1500",
+        "default_rack": 0,
+        "default_slot": 1,
+        "tsap_order": ("S7_BASIC", "OP", "PG"),
+        "max_pdu": 960,
+        "supports_put_get_tags": True,
+        "supports_classic_mc7_blocks": False,
+        "supports_szl_diagnostics": False,
+        "notes": (
+            "Online S7comm PUT/GET support (rack 0, slot 1, up to 960B PDU): live tag read/write, watch tables, "
+            "historian, shadow replay, and OT safety gates. Requires 'Permit access with PUT/GET' enabled in "
+            "TIA Portal and non-optimized DBs. Block download uses TIA Portal / S7commPlus."
+        ),
+    },
+}
+
+
+def resolve_plc_profile(
+    plc_family: Optional[str] = None,
+    rack: Optional[int] = None,
+    slot: Optional[int] = None,
+    connection_type: str = "AUTO",
+) -> Dict[str, Any]:
+    """Resolve Siemens PLC connection profile (S7-300/400/1200/1500) with safe defaults."""
+    fam_norm = (plc_family or "").strip().upper().replace("_", "-")
+    if fam_norm in ("S7300", "300"):
+        fam_norm = "S7-300"
+    elif fam_norm in ("S7400", "400"):
+        fam_norm = "S7-400"
+    elif fam_norm in ("S71200", "1200"):
+        fam_norm = "S7-1200"
+    elif fam_norm in ("S71500", "1500"):
+        fam_norm = "S7-1500"
+
+    if fam_norm in S7_PLC_PROFILES:
+        prof = dict(S7_PLC_PROFILES[fam_norm])
+    elif rack in (None, 0) and slot in (0, 1):
+        prof = dict(S7_PLC_PROFILES["S7-1500"])
+        prof["family"] = "S7-1200/S7-1500"
+    else:
+        prof = dict(S7_PLC_PROFILES["S7-300"])
+
+    eff_rack = int(prof["default_rack"]) if rack is None else int(rack)
+    eff_slot = int(prof["default_slot"]) if slot is None else int(slot)
+    ct_up = (connection_type or "AUTO").strip().upper()
+    if ct_up != "AUTO" and ct_up in S7_CONN_TYPES:
+        tsap_order = (ct_up,)
+    else:
+        tsap_order = tuple(prof["tsap_order"])
+
+    prof["rack"] = eff_rack
+    prof["slot"] = eff_slot
+    prof["tsap_order"] = list(tsap_order)
+    return prof
+
+
 def describe_s7_error(err: int) -> str:
     """Return a concise diagnostic description for an S7comm error code."""
     return S7_ERROR_DESCRIPTIONS.get(int(err) & 0xFFFF, f"S7comm error 0x{int(err) & 0xFFFF:04X}")
+
+
+def describe_s7_item_return_code(code: int) -> str:
+    """Return a concise diagnostic description (including S7-1200/1500 PUT/GET & Optimized DB hints) for a Var item return code."""
+    c = int(code) & 0xFF
+    return S7_ITEM_RETURN_CODES.get(c, f"S7 item return code 0x{c:02X}")
 
 
 def _s7_block_type_hex(block_type: str) -> bytes:
@@ -777,7 +898,10 @@ class S7ConnectionPool:
         connection_type: str = "AUTO",
     ) -> _PooledS7Conn:
         ct_up = (connection_type or "AUTO").strip().upper()
-        candidates = ["PG", "OP", "S7_BASIC"] if ct_up == "AUTO" else [ct_up if ct_up in S7_CONN_TYPES else "PG"]
+        if ct_up == "AUTO":
+            candidates = ["S7_BASIC", "OP", "PG"] if (int(rack) == 0 and int(slot) in (0, 1)) else ["PG", "OP", "S7_BASIC"]
+        else:
+            candidates = [ct_up if ct_up in S7_CONN_TYPES else "PG"]
         last_cotp_err: Optional[Exception] = None
 
         for idx, cand_type in enumerate(candidates):
@@ -799,8 +923,8 @@ class S7ConnectionPool:
                     raise ConnectionError(
                         f"PLC rejected COTP Connection Request (TSAP type={cand_type}, rack={rack}, slot={slot})"
                     )
-                # 2. S7 Setup Communication
-                sock.sendall(build_s7_setup_comm(pdu_ref=1, max_pdu=480))
+                # 2. S7 Setup Communication (request up to 960B PDU; S7-300 negotiates 240B, S7-400 480B, S7-1500 960B)
+                sock.sendall(build_s7_setup_comm(pdu_ref=1, max_pdu=960))
                 setup_resp = recv_tpkt(sock)
                 _, err, param, _ = parse_s7_ack_data(setup_resp)
                 if err != 0:
@@ -976,6 +1100,7 @@ class S7ConnectionPool:
                         "data_type": addr.data_type,
                         "ok": False,
                         "return_code": f"0x{ret_code:02X}",
+                        "error": describe_s7_item_return_code(ret_code),
                     })
                 else:
                     results.append({
@@ -1044,14 +1169,17 @@ class S7ConnectionPool:
 
             for idx, (item, addr, _) in enumerate(chunk):
                 rc = data[idx] if idx < len(data) else 0x00
-                results.append({
+                entry: Dict[str, Any] = {
                     "address": addr.raw,
                     "symbol": item.get("symbol"),
                     "data_type": addr.data_type,
                     "written_value": item.get("value"),
                     "ok": rc == 0xFF,
                     "return_code": f"0x{rc:02X}",
-                })
+                }
+                if rc != 0xFF:
+                    entry["error"] = describe_s7_item_return_code(rc)
+                results.append(entry)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
@@ -1714,7 +1842,7 @@ class S7ConnectionPool:
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     "error": f"COTP rejected (PDU={cotp_code})",
                 }
-            sock.sendall(build_s7_setup_comm(pdu_ref=1, max_pdu=480))
+            sock.sendall(build_s7_setup_comm(pdu_ref=1, max_pdu=960))
             setup_resp = recv_tpkt(sock)
             _, err, param, _ = parse_s7_ack_data(setup_resp)
             if err != 0:
@@ -1912,7 +2040,11 @@ class S7ConnectionPool:
         # ---- Stage 3: ISO-on-TCP COTP TSAP Matrix & Optional Rack/Slot Auto-Discovery ----
         t3 = time.perf_counter()
         ct_req = (connection_type or "AUTO").strip().upper()
-        tsap_order = ["PG", "OP", "S7_BASIC"] if ct_req == "AUTO" else [ct_req if ct_req in S7_CONN_TYPES else "PG"]
+        is_modern_slot = int(rack) == 0 and int(slot) in (0, 1)
+        if ct_req == "AUTO":
+            tsap_order = ["S7_BASIC", "OP", "PG"] if is_modern_slot else ["PG", "OP", "S7_BASIC"]
+        else:
+            tsap_order = [ct_req if ct_req in S7_CONN_TYPES else "PG"]
         tsap_matrix: Dict[str, Dict[str, Any]] = {}
         best_probe: Optional[Dict[str, Any]] = None
         for ct in tsap_order:
@@ -1923,11 +2055,12 @@ class S7ConnectionPool:
 
         discovered_rack_slot: Optional[Dict[str, Any]] = None
         if best_probe is None and auto_probe_slots:
-            candidates = [(0, 2), (0, 3), (0, 1), (0, 4), (1, 2), (1, 3)]
+            candidates = [(0, 2), (0, 1), (0, 3), (0, 0), (0, 4), (1, 2), (1, 3)]
             for cand_r, cand_s in candidates:
                 if (cand_r, cand_s) == (int(rack), int(slot)):
                     continue
-                for ct in ("PG", "OP", "S7_BASIC"):
+                cand_tsaps = ("S7_BASIC", "OP", "PG") if (cand_r == 0 and cand_s in (0, 1)) else ("PG", "OP", "S7_BASIC")
+                for ct in cand_tsaps:
                     p = self._probe_single_cotp_s7(resolved_ip, int(port), cand_r, cand_s, ct, min(eff_timeout, 1.5))
                     if p["ok"]:
                         discovered_rack_slot = {
@@ -1935,6 +2068,7 @@ class S7ConnectionPool:
                             "slot": cand_s,
                             "connection_type": ct,
                             "negotiated_pdu": p.get("negotiated_pdu"),
+                            "likely_plc_family": "S7-1200/S7-1500" if (cand_r == 0 and cand_s in (0, 1)) else "S7-300/S7-400",
                         }
                         break
                 if discovered_rack_slot is not None:
@@ -1945,7 +2079,7 @@ class S7ConnectionPool:
         if not cotp_ok:
             if discovered_rack_slot:
                 cotp_rem = (
-                    f"COTP rejected on requested rack={rack}, slot={slot}, BUT a Siemens CPU responded on "
+                    f"COTP rejected on requested rack={rack}, slot={slot}, BUT a Siemens CPU ({discovered_rack_slot['likely_plc_family']}) responded on "
                     f"rack={discovered_rack_slot['rack']}, slot={discovered_rack_slot['slot']} "
                     f"(TSAP={discovered_rack_slot['connection_type']}, PDU={discovered_rack_slot['negotiated_pdu']}). "
                     f"Re-run with rack={discovered_rack_slot['rack']}, slot={discovered_rack_slot['slot']}!"
@@ -1953,10 +2087,11 @@ class S7ConnectionPool:
             else:
                 cotp_rem = (
                     f"TCP port {port} is open, but ISO-on-TCP COTP handshake failed for rack={rack}, slot={slot} across {tsap_order}. "
-                    "Verify CPU rack/slot (S7-300=rack 0 slot 2; S7-400=rack 0 slot 3), PUT/GET or PG/OP connection resources, and that no other engineering station exhausted all CPU connections."
+                    "Verify CPU rack/slot (S7-300=rack 0 slot 2; S7-400=rack 0 slot 3; S7-1200/1500=rack 0 slot 1), "
+                    "TIA Portal 'Permit access with PUT/GET communication', and available CPU connection resources."
                 )
             blocking_issues.append(cotp_rem)
-        elif ct_req == "AUTO" and not tsap_matrix.get("PG", {}).get("ok"):
+        elif ct_req == "AUTO" and (not is_modern_slot) and not tsap_matrix.get("PG", {}).get("ok"):
             w = (
                 f"PG connection resource (TSAP 0x01) is occupied on rack={rack}, slot={slot} (often held by SIMATIC Manager), "
                 f"so communication fell back to {best_probe['connection_type']} TSAP. Live monitoring and S7comm transfers will use {best_probe['connection_type']}."
@@ -2152,28 +2287,49 @@ class S7ConnectionPool:
                     blk_rem = w
         except Exception as exc:
             blk_ok = False
-            blk_rem = f"S7comm Block Management service query failed: {exc}. Verify CPU allows S7comm block access and is not read/write protected."
-            blocking_issues.append(blk_rem)
-            blk_details = {"error": str(exc)}
+            exc_txt = str(exc)
+            if is_modern_slot and ("0x8104" in exc_txt or "not supported" in exc_txt.lower() or "unexpected" in exc_txt.lower()):
+                blk_rem = (
+                    "Classic S7-300/400 block listing is unavailable on rack=0, slot=0/1 (typical for Siemens S7-1200/S7-1500 PUT/GET mode). "
+                    "Live S7comm tag reads/writes (non-optimized DBs, I/Q/M), watch tables, historian, and shadow replay ARE supported; "
+                    "use TIA Portal for S7-1200/1500 program block downloads."
+                )
+                warnings.append(blk_rem)
+            else:
+                blk_rem = f"S7comm Block Management service query failed: {exc}. Verify CPU allows S7comm block access and is not read/write protected."
+                blocking_issues.append(blk_rem)
+            blk_details = {"error": exc_txt}
+
+        put_get_modern_mode = bool(is_modern_slot and cotp_ok and (not blk_ok) and (not blocking_issues))
+        order_num = str(cpu_info.get("order_number") or "")
+        if put_get_modern_mode or is_modern_slot:
+            plc_family_hint = "S7-1200/S7-1500 (PUT/GET S7comm)"
+        elif "6ES7 4" in order_num or int(slot) == 3:
+            plc_family_hint = "S7-400 (STEP 7 Classic)"
+        else:
+            plc_family_hint = "S7-300/S7-400 (STEP 7 Classic)"
 
         stages.append({
             "stage": "block_transfer_readiness",
             "ok": blk_ok,
-            "status": "PASS" if (blk_ok and not blk_rem) else ("WARN" if blk_ok else "FAIL"),
+            "status": "PASS" if (blk_ok and not blk_rem) else ("WARN" if (blk_ok or put_get_modern_mode) else "FAIL"),
             "latency_ms": round((time.perf_counter() - t6) * 1000.0, 2),
             "details": blk_details,
             "remediation": blk_rem,
         })
 
         return {
-            "ok": tcp_ok and cotp_ok and blk_ok,
+            "ok": tcp_ok and cotp_ok and (blk_ok or put_get_modern_mode),
             "host": host,
             "resolved_ip": resolved_ip,
             "port": int(port),
             "rack": int(rack),
             "slot": int(slot),
+            "plc_family_hint": plc_family_hint,
+            "classic_block_transfer_supported": blk_ok,
+            "put_get_tag_access_supported": tcp_ok and cotp_ok,
             "network_reachable": True,
-            "s7comm_healthy": cotp_ok and blk_ok,
+            "s7comm_healthy": cotp_ok and (blk_ok or put_get_modern_mode),
             "selected_connection_type": selected_ct,
             "negotiated_pdu": neg_pdu,
             "max_block_chunk_bytes": max_chunk,
@@ -2755,8 +2911,9 @@ class VirtualS7PLC:
                         count += 1
             elif isinstance(symbols, list):
                 for item in symbols:
-                    if isinstance(item, dict) and item.get("symbol") and item.get("address"):
-                        ks = str(item["symbol"]).strip().strip('"').upper()
+                    sym_name = (item.get("symbol") or item.get("name")) if isinstance(item, dict) else None
+                    if sym_name and item.get("address"):
+                        ks = str(sym_name).strip().strip('"').upper()
                         addr_s = str(item["address"]).strip()
                         dt_s = str(item.get("data_type") or "").strip().upper() or None
                         self.symbols[ks] = (addr_s, dt_s)
@@ -4196,6 +4353,7 @@ class EnhancedS7LoopbackServer:
         max_pdu: int = 480,
         allowed_connection_types: Optional[Sequence[str]] = None,
         allowed_rack_slots: Optional[Sequence[Tuple[int, int]]] = None,
+        put_get_only: bool = False,
     ) -> None:
         self.host = host
         self.requested_port = port
@@ -4211,6 +4369,7 @@ class EnhancedS7LoopbackServer:
             if allowed_rack_slots is not None
             else None
         )
+        self.put_get_only = bool(put_get_only)
         self._server: Optional[socketserver.ThreadingTCPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port: int = port
@@ -4239,6 +4398,7 @@ class EnhancedS7LoopbackServer:
         server_max_pdu = self.max_pdu
         allowed_conn_codes = self.allowed_connection_types
         allowed_rs = self.allowed_rack_slots
+        put_get_only_mode = self.put_get_only
         collect_blocks = self._collect_plc_blocks
         fault_hooks = self.fault_on_insert_blocks
 
@@ -4536,6 +4696,11 @@ class EnhancedS7LoopbackServer:
                             hdr = struct.pack(">BBHHHHBB", 0x32, 0x03, 0x0000, pdu_ref, len(r_param), 0, 0, 0)
                             sock.sendall(wrap_tpkt_cotp_dt(hdr + r_param))
                     elif rosctr == 0x07 and len(param) >= 7:
+                        if put_get_only_mode:
+                            # S7-1200/S7-1500 PUT/GET mode rejects classic S7-300/400 SZL & Block List UserData (0x8104)
+                            hdr = struct.pack(">BBHHHHBB", 0x32, 0x03, 0x0000, pdu_ref, 0, 0, 0x81, 0x04)
+                            sock.sendall(wrap_tpkt_cotp_dt(hdr))
+                            continue
                         group = param[5] & 0x0F
                         subfunc = param[6]
                         if group == 0x03 and subfunc == 0x01:  # List Blocks Count
@@ -4609,6 +4774,8 @@ __all__ = [
     "S7_BLOCK_TYPE_CODES",
     "S7_BLOCK_TYPE_NAMES",
     "S7_ERROR_DESCRIPTIONS",
+    "S7_ITEM_RETURN_CODES",
+    "S7_PLC_PROFILES",
     "ParsedS7Address",
     "parse_s7_address",
     "encode_s7_value",
@@ -4627,6 +4794,8 @@ __all__ = [
     "build_end_upload_pdu",
     "parse_s7_frame",
     "describe_s7_error",
+    "describe_s7_item_return_code",
+    "resolve_plc_profile",
     "S7ConnectionPool",
     "WatchTableMonitor",
     "PLCDataCollector",

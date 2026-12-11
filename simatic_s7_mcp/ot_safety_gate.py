@@ -36,9 +36,9 @@ import secrets
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from .autonomous_pipeline import compute_project_fingerprint, parse_block_identifier
+from .autonomous_pipeline import compute_project_fingerprint
 from .verification_studio import VirtualS7PLC
 
 
@@ -1174,7 +1174,7 @@ def _load_fresh_virtual_plc(
     for bname, src in (blocks or {}).items():
         plc.load_block(str(bname), str(src))
     if symbols:
-        plc.load_symbols(symbols)
+        plc.set_symbols(symbols)
     plc.cpu_mode = "RUN"
     return plc
 

@@ -21,6 +21,7 @@ from .cli_and_agents import (
     generate_client_config,
     run_doctor,
 )
+from .demo_runner import run_zero_hardware_demo
 from .com_worker import PersistentComWorker
 from .contracts import (
     AccessMode,
@@ -72,6 +73,8 @@ from .runtime_engine import (
     S7_BLOCK_TYPE_CODES,
     S7_CONN_TYPES,
     S7_ERROR_DESCRIPTIONS,
+    S7_ITEM_RETURN_CODES,
+    S7_PLC_PROFILES,
     EnhancedS7LoopbackServer,
     PLCDataCollector,
     ParsedS7Address,
@@ -92,9 +95,11 @@ from .runtime_engine import (
     build_upload_block_pdu,
     decode_s7_value,
     describe_s7_error,
+    describe_s7_item_return_code,
     encode_s7_value,
     parse_s7_address,
     parse_s7_frame,
+    resolve_plc_profile,
 )
 from .s7_mc7 import (
     MC7_FOOTER_SIZE,
@@ -219,6 +224,8 @@ __all__ = [
     "S7_CONN_TYPES",
     "S7_BLOCK_TYPE_CODES",
     "S7_ERROR_DESCRIPTIONS",
+    "S7_ITEM_RETURN_CODES",
+    "S7_PLC_PROFILES",
     "EnhancedS7LoopbackServer",
     "PLCDataCollector",
     "ParsedS7Address",
@@ -239,6 +246,8 @@ __all__ = [
     "build_end_upload_pdu",
     "parse_s7_frame",
     "describe_s7_error",
+    "describe_s7_item_return_code",
+    "resolve_plc_profile",
     "decode_s7_value",
     "encode_s7_value",
     "parse_s7_address",
@@ -319,4 +328,5 @@ __all__ = [
     "prove_safety_invariants",
     "render_human_review_dossier",
     "run_shadow_replay",
+    "run_zero_hardware_demo",
 ]

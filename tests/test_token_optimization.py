@@ -16,7 +16,6 @@ from simatic_s7_mcp import (
     encode_toon_table,
     estimate_tokens,
     execute_code_mode,
-    execute_pipeline,
     govern_response,
     measure_surface_tokens,
     minify_json,
