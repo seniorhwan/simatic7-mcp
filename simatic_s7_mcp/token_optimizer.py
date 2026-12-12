@@ -823,7 +823,7 @@ ROLE_PROFILES: Dict[str, List[str]] = {
 COMPACT_TOOL_DESCRIPTIONS: Dict[str, str] = {
     "s7_workspace_status": "Inspect STEP 7 workspace mode, FAT certificates, rollback ledger, and PLC types.",
     "s7_doctor": "Run environment readiness checks for STEP 7 Classic COM, PLCSIM, and offline engines.",
-    "s7_generate_client_config": "Generate drop-in MCP configs for VS Code, Antigravity, Codex, or Claude Code.",
+    "s7_generate_client_config": "Generate drop-in MCP configs for Claude Desktop, Claude Code, VS Code, Antigravity, or Codex.",
     "s7_project_scaffold": "Create or open a STEP 7 Classic project with CPU rack, symbols, and mandatory error OBs.",
     "s7_project_browse": "List STEP 7 projects, stations, blocks, or compiled MC7 contents in offline/COM workspace.",
     "s7_hw_catalog_search": "Search authentic Siemens S7-300/400/ET200M hardware MLFB modules with pagination.",
@@ -957,18 +957,103 @@ def _short_type_name(ann: Any) -> str:
     return getattr(ann, "__name__", "str")
 
 
+COMMON_PARAM_DESCRIPTIONS: Dict[str, str] = {
+    "action": "Operation to perform.",
+    "address": "S7 address (e.g., I0.0, Q0.1, M10.0, DB1.DBD4, PIW256).",
+    "approval_ticket": "Single-use Ed25519 approval ticket minted out-of-band by a Senior Engineer CLI.",
+    "args": "JSON object of arguments for the target tool.",
+    "artifact_id": "Offloaded artifact handle (format: art_<12hex>).",
+    "awl_code": "Siemens STEP 7 STL/AWL source code.",
+    "block_name": "Block identifier (e.g., OB1, FC10, FB2, DB1, UDT1).",
+    "blocks": "Mapping or list of block definitions to load, compare, or deploy.",
+    "byte_length": "Number of bytes to read or write.",
+    "category": "Tool category filter (hw, iec, runtime, sim, safety, project, system).",
+    "change_request_id": "Staged safety change request ID (format: cr_<12hex>).",
+    "client": "Target MCP client (claude-desktop, claude, vscode, antigravity, codex, all).",
+    "code": "Sandboxed Python code snippet using s7.call(tool, **kw).",
+    "confirm_live_write": "Explicit safety latch; must be true alongside S7_WRITES_ENABLED=true.",
+    "cpu_mlfb": "Siemens CPU order number (e.g., 6ES7 315-2EH14-0AB0, 6ES7 515-2AM02-0AB0).",
+    "cycles": "Number of deterministic PLC scan cycles to execute.",
+    "data_type": "IEC 61131-3 type (BOOL, BYTE, WORD, INT, DWORD, DINT, REAL, S5TIME, TIME).",
+    "db_number": "Siemens Data Block number (e.g., 1 for DB1).",
+    "detail": "Discovery output tier: names, compact (TOON), or schema.",
+    "enable_code_mode": "Enable opt-in AST-sandboxed s7_code_exec tool.",
+    "expected_content_hash": "SHA-256 hash from last read for optimistic concurrency protection.",
+    "fbd_code": "IEC 61131-3 FBD/FUP source code.",
+    "fields": "Optional dot-paths to project from JSON response.",
+    "format": "Response encoding mode: auto, json, or toon.",
+    "graph_spec": "S7-GRAPH sequential function chart specification.",
+    "host": "PLC IP address or hostname (e.g., 192.168.0.10 or 127.0.0.1).",
+    "lad_code": "Pure STEP 7 LAD/KOP source code.",
+    "limit": "Maximum number of items or characters to return.",
+    "max_bytes": "Maximum wire payload bytes before offloading to disk artifact.",
+    "mode": "Access posture: read-only, read-write, or full.",
+    "modules": "List of rack/slot/MLFB hardware module definitions.",
+    "offset": "Character or byte offset for slicing or DB access.",
+    "path": "File path or dot/index jq query path.",
+    "pattern": "Regular expression pattern for search/grep.",
+    "plant_model": "Closed-loop physical plant simulation parameters.",
+    "port": "TCP port (default 102 for ISO-on-TCP RFC 1006).",
+    "project_name": "STEP 7 project name or directory identifier.",
+    "query": "Search keywords matching names, categories, or descriptions.",
+    "rack": "PLC rack number (0 for S7-300/1200/1500).",
+    "reset_memory": "Reset VirtualS7PLC I/Q/M/DB/Timer/Counter memory before loading.",
+    "scenario": "List of deterministic simulation test steps with stimulus and assertions.",
+    "scl_code": "IEC 61131-3 SCL/ST source code.",
+    "slot": "CPU slot number (2 for S7-300, 1 for S7-1200/1500, 2/3 for S7-400).",
+    "source_code": "PLC block source code (LAD/FBD/STL/SCL/DB/UDT).",
+    "start_offset": "Starting byte offset within the target Data Block or memory area.",
+    "steps": "Ordered list of workflow steps ({id, tool, args}) supporting $step_id.field refs.",
+    "surface": "Static MCP tool surface: gateway, direct, or profile:<role>.",
+    "symbols": "Symbol table entries mapping symbolic tag names to S7 addresses and types.",
+    "tags": "List of tag addresses or symbolic names to read, write, or monitor.",
+    "timeout_s": "Network or execution timeout in seconds.",
+    "tool": "Exact underlying STEP 7 tool name from s7_discover.",
+    "tools": "List of exact STEP 7 tool names to inspect.",
+    "value": "Value to write to the PLC tag or register.",
+    "writes_enabled": "Set S7_WRITES_ENABLED=true in generated config (default false).",
+}
+
+
+def _parse_google_args_descriptions(doc: Optional[str]) -> Dict[str, str]:
+    """Extract concise parameter descriptions from a Google-style Args: docstring section."""
+    if not doc:
+        return {}
+    lines = doc.splitlines()
+    out: Dict[str, str] = {}
+    in_args = False
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped in ("Args:", "Parameters:"):
+            in_args = True
+            continue
+        if in_args:
+            if not stripped:
+                continue
+            if not raw.startswith((" ", "\t")) and stripped.endswith(":"):
+                break
+            m = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\([^)]*\))?\s*:\s*(.+)$", stripped)
+            if m:
+                out[m.group(1)] = m.group(2).strip()
+    return out
+
+
 class ToolCatalogRegistry:
-    """In-memory registry of all 40 underlying STEP 7 tools for progressive discovery & dispatch."""
+    """In-memory registry of all 43 underlying STEP 7 tools for progressive discovery & dispatch."""
 
     def __init__(self, tools_by_name: Dict[str, Tuple[Callable[..., Any], Any]]) -> None:
         self._entries: Dict[str, Dict[str, Any]] = {}
         for name, (fn, annotations) in sorted(tools_by_name.items()):
             sig = inspect.signature(fn)
+            doc_args = _parse_google_args_descriptions(inspect.getdoc(fn))
             req: List[str] = []
             opt: List[str] = []
             props: Dict[str, Any] = {}
             for pname, p in sig.parameters.items():
                 ps = _compact_type_schema(p.annotation)
+                pdesc = doc_args.get(pname) or COMMON_PARAM_DESCRIPTIONS.get(pname)
+                if pdesc:
+                    ps["description"] = pdesc
                 if p.default is inspect.Parameter.empty:
                     req.append(pname)
                 else:

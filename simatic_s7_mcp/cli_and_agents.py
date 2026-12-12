@@ -1,10 +1,11 @@
 """CLI doctor diagnostics, AI IDE configuration generators, MCP Resources, and MCP Prompts.
 
 Supports drop-in configuration for:
+- Claude for Desktop (`claude_desktop_config.json` on macOS, Linux, Windows)
+- Claude Code (`.mcp.json` + `claude mcp add` command)
 - VS Code (`.vscode/mcp.json`)
 - Google Antigravity (`antigravity` MCP JSON config)
 - OpenAI Codex (`~/.codex/config.toml` + CLI command)
-- Claude Code (`.mcp.json` + `claude mcp add` command)
 """
 
 from __future__ import annotations
@@ -72,6 +73,14 @@ def run_doctor(
     mode = access_mode or resolve_access_mode()
 
     has_mcp = importlib.util.find_spec("mcp") is not None
+    mcp_sdk_family = "fallback"
+    if has_mcp:
+        if importlib.util.find_spec("mcp.server.mcpserver") is not None:
+            mcp_sdk_family = "v2"
+        elif importlib.util.find_spec("mcp.server.fastmcp") is not None:
+            mcp_sdk_family = "v1"
+        else:
+            mcp_sdk_family = "v2"
     has_pywinauto = importlib.util.find_spec("pywinauto") is not None
     has_win32com = importlib.util.find_spec("win32com") is not None
     syswow_ps = Path(r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe")
@@ -99,7 +108,11 @@ def run_doctor(
         {
             "id": "mcp_sdk",
             "ok": has_mcp,
-            "detail": "installed" if has_mcp else "not installed (run: pip install 'mcp>=1.2.0')",
+            "detail": (
+                f"installed (sdk={mcp_sdk_family}, transports=stdio|streamable-http, stderr_logging=true)"
+                if has_mcp
+                else "not installed (run: uv add \"mcp[cli]\" or pip install \"mcp[cli]\")"
+            ),
         },
         {
             "id": "workspace_writable",
@@ -141,7 +154,7 @@ def run_doctor(
 
     recommendations: List[str] = []
     if not has_mcp:
-        recommendations.append("Install the official MCP Python SDK: pip install 'mcp>=1.2.0'")
+        recommendations.append("Install the official MCP Python SDK: uv add \"mcp[cli]\" (or pip install \"mcp[cli]\")")
     if is_windows and not native_bridge.is_file():
         recommendations.append("Optional <5 ms boost: build native/s7_com_bridge.exe via native/build_bridge.bat")
     if is_windows and not binaries.get("S7TGTOPX.EXE"):
@@ -155,11 +168,17 @@ def run_doctor(
         "server_script": str(script_path),
         "access_mode": mode.value,
         "audit_log_path": str(audit_log_path) if audit_log_path else str(ws / "audit.jsonl"),
+        "mcp_sdk_family": mcp_sdk_family,
+        "stderr_logging_active": True,
+        "supported_transports": ["stdio", "streamable-http"],
         "capabilities": {
             "offline_iec_61131_3": True,
             "offline_hw_config_din_rail": True,
             "virtual_s7_plc_simulator": True,
             "s7comm_pooled_batch_runtime": True,
+            "s7_1200_1500_put_get": True,
+            "streamable_http_transport": True,
+            "protocol_tool_errors": True,
             "live_simatic_com_automation": is_windows and (native_bridge.is_file() or has_syswow_ps),
             "live_plcsim_s7prosim": is_windows and (native_bridge.is_file() or has_syswow_ps),
             "pywinauto_available": has_pywinauto,
@@ -180,10 +199,12 @@ def generate_client_config(
     surface: str = "gateway",
     enable_code_mode: bool = False,
 ) -> Dict[str, Any]:
-    """Generate ready-to-paste MCP client configuration for VS Code, Antigravity, Codex, or Claude Code."""
+    """Generate ready-to-paste MCP client configuration for Claude Desktop, Claude Code, VS Code, Antigravity, or Codex."""
     target = client.strip().lower()
-    if target not in ("vscode", "antigravity", "codex", "claude", "all"):
-        raise ValueError(f"Unsupported client '{client}'. Use one of: vscode, antigravity, codex, claude, all.")
+    if target not in ("claude-desktop", "vscode", "antigravity", "codex", "claude", "all"):
+        raise ValueError(
+            f"Unsupported client '{client}'. Use one of: claude-desktop, vscode, antigravity, codex, claude, all."
+        )
 
     script = str(Path(server_script).resolve() if server_script else (Path(__file__).resolve().parent.parent / "simatic_s7_mcp_server.py").resolve())
     py_exe = python_executable or sys.executable or "python"
@@ -194,9 +215,11 @@ def generate_client_config(
         "S7_MCP_SURFACE": surf,
     }
     args = [script, "--mode", mode, "--surface", surf]
+    uvx_args = ["simatic-s7-classic-mcp", "--mode", mode, "--surface", surf]
     if enable_code_mode:
         env_map["S7_MCP_CODE_MODE"] = "true"
         args.append("--enable-code-mode")
+        uvx_args.append("--enable-code-mode")
 
     if target == "all":
         return {
@@ -205,8 +228,43 @@ def generate_client_config(
             "surface": surf,
             "configs": {
                 c: generate_client_config(c, Path(script), py_exe, mode, writes_enabled, surf, enable_code_mode)
-                for c in ("vscode", "antigravity", "codex", "claude")
+                for c in ("claude-desktop", "vscode", "antigravity", "codex", "claude")
             },
+        }
+
+    if target == "claude-desktop":
+        uvx_payload = {
+            "mcpServers": {
+                "simatic-s7-classic": {
+                    "command": "uvx",
+                    "args": uvx_args,
+                    "env": env_map,
+                }
+            }
+        }
+        python_payload = {
+            "mcpServers": {
+                "simatic-s7-classic": {
+                    "command": py_exe,
+                    "args": args,
+                    "env": env_map,
+                }
+            }
+        }
+        return {
+            "ok": True,
+            "client": "claude-desktop",
+            "target_file": "~/Library/Application Support/Claude/claude_desktop_config.json",
+            "target_files": {
+                "macos": "~/Library/Application Support/Claude/claude_desktop_config.json",
+                "linux": "~/.config/Claude/claude_desktop_config.json",
+                "windows": r"%APPDATA%\Claude\claude_desktop_config.json",
+            },
+            "format": "json",
+            "inspector_command": f"npx @modelcontextprotocol/inspector uvx {' '.join(uvx_args)}",
+            "config": uvx_payload,
+            "python_fallback_config": python_payload,
+            "rendered": json.dumps(uvx_payload, indent=2),
         }
 
     if target == "vscode":

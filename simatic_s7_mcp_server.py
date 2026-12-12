@@ -74,6 +74,7 @@ import hashlib
 import inspect
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -169,56 +170,131 @@ if sys.platform == "win32":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-try:
-    from mcp.server.fastmcp import FastMCP
-    MCP_SDK_AVAILABLE = True
-except ImportError:
+# Strict STDIO safety: route all server diagnostics exclusively to stderr (never stdout).
+logger = logging.getLogger("simatic_s7_mcp")
+
+
+def configure_stderr_logging(level_name: Optional[str] = None) -> logging.Logger:
+    """Configure structured stderr-only logging compliant with MCP STDIO transport rules."""
+    resolved_name = (level_name or os.environ.get("S7_LOG_LEVEL", "WARNING")).strip().upper()
+    level = getattr(logging, resolved_name, logging.WARNING)
+    logger.setLevel(level)
+    logger.propagate = False
+    existing = next((h for h in logger.handlers if getattr(h, "_s7_stderr_handler", False)), None)
+    if existing is None:
+        handler = logging.StreamHandler(sys.stderr)
+        handler._s7_stderr_handler = True  # type: ignore[attr-defined]
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(handler)
+    else:
+        existing.setStream(sys.stderr)  # type: ignore[attr-defined]
+        existing.setLevel(level)
+    return logger
+
+
+configure_stderr_logging()
+
+
+class _FallbackToolError(Exception):
+    """Fallback ToolError when the MCP Python SDK is not installed."""
+
+
+class _FallbackMCPServer:
+    """Lightweight MCPServer/FastMCP fallback shim for CLI diagnostics, config export, and unit tests when 'mcp' is not installed."""
+
+    def __init__(
+        self,
+        name: str,
+        instructions: str = "",
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        streamable_http_path: str = "/mcp",
+        stateless_http: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        self.name = name
+        self.instructions = instructions
+        self.host = host
+        self.port = port
+        self.streamable_http_path = streamable_http_path
+        self.stateless_http = stateless_http
+        self._extra_kwargs = kwargs
+        self._tools: Dict[str, Dict[str, Any]] = {}
+        self._resources: Dict[str, Callable[..., Any]] = {}
+        self._prompts: Dict[str, Callable[..., Any]] = {}
+
+    def tool(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._tools[kwargs.get("name") or fn.__name__] = {
+                "fn": fn,
+                "annotations": kwargs.get("annotations"),
+            }
+            return fn
+        if args and callable(args[0]):
+            return _decorator(args[0])
+        return _decorator
+
+    def resource(self, uri: str, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._resources[uri] = fn
+            return fn
+        return _decorator
+
+    def prompt(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self._prompts[kwargs.get("name") or fn.__name__] = fn
+            return fn
+        if args and callable(args[0]):
+            return _decorator(args[0])
+        return _decorator
+
+    def run(self, transport: str = "stdio", **kwargs: Any) -> None:
+        raise SystemExit(
+            f"Missing 'mcp' package required to run {transport} MCP server. "
+            "Install it with: pip install \"mcp[cli]\" (or uv add \"mcp[cli]\")"
+        )
+
+
+def _resolve_mcp_sdk() -> Tuple[Any, Any, bool, str]:
+    """Resolve MCP Python SDK v2 (MCPServer) or v1 (FastMCP) + ToolError with safe fallback."""
+    # Prefer MCP Python SDK v2.0+ (2026-07-28 spec: mcp.server.MCPServer)
     try:
-        from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[import-not-found]
-        MCP_SDK_AVAILABLE = True
+        from mcp.server import MCPServer as _V2Server  # type: ignore[import-not-found]
+        try:
+            from mcp.server.mcpserver.exceptions import ToolError as _V2ToolError  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from mcp.server.fastmcp.exceptions import ToolError as _V2ToolError  # type: ignore[import-not-found]
+            except ImportError:
+                _V2ToolError = _FallbackToolError
+        return _V2Server, _V2ToolError, True, "v2"
     except ImportError:
-        MCP_SDK_AVAILABLE = False
+        pass
 
-        class FastMCP:  # type: ignore[no-redef]
-            """Lightweight FastMCP fallback shim for CLI diagnostics, config export, and unit tests when 'mcp' is not installed."""
+    try:
+        from mcp.server.mcpserver import MCPServer as _V2SubServer  # type: ignore[import-not-found]
+        try:
+            from mcp.server.mcpserver.exceptions import ToolError as _V2SubToolError  # type: ignore[import-not-found]
+        except ImportError:
+            _V2SubToolError = _FallbackToolError
+        return _V2SubServer, _V2SubToolError, True, "v2"
+    except ImportError:
+        pass
 
-            def __init__(self, name: str, instructions: str = "", **kwargs: Any) -> None:
-                self.name = name
-                self.instructions = instructions
-                self._tools: Dict[str, Dict[str, Any]] = {}
-                self._resources: Dict[str, Callable[..., Any]] = {}
-                self._prompts: Dict[str, Callable[..., Any]] = {}
+    # Fallback to MCP Python SDK v1.x (mcp.server.fastmcp.FastMCP)
+    try:
+        from mcp.server.fastmcp import FastMCP as _V1Server  # type: ignore[import-not-found]
+        try:
+            from mcp.server.fastmcp.exceptions import ToolError as _V1ToolError  # type: ignore[import-not-found]
+        except ImportError:
+            _V1ToolError = _FallbackToolError
+        return _V1Server, _V1ToolError, True, "v1"
+    except ImportError:
+        return _FallbackMCPServer, _FallbackToolError, False, "fallback"
 
-            def tool(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-                def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-                    self._tools[kwargs.get("name") or fn.__name__] = {
-                        "fn": fn,
-                        "annotations": kwargs.get("annotations"),
-                    }
-                    return fn
-                if args and callable(args[0]):
-                    return _decorator(args[0])
-                return _decorator
 
-            def resource(self, uri: str, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-                def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-                    self._resources[uri] = fn
-                    return fn
-                return _decorator
-
-            def prompt(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-                def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-                    self._prompts[kwargs.get("name") or fn.__name__] = fn
-                    return fn
-                if args and callable(args[0]):
-                    return _decorator(args[0])
-                return _decorator
-
-            def run(self, *args: Any, **kwargs: Any) -> None:
-                raise SystemExit(
-                    "Missing 'mcp' package required to run stdio MCP server. "
-                    "Install it with: pip install \"mcp[cli]\" pywinauto pywin32"
-                )
+MCPServer, ToolError, MCP_SDK_AVAILABLE, MCP_SDK_FAMILY = _resolve_mcp_sdk()
+FastMCP = MCPServer
 
 
 # Optional Windows GUI automation imports (handled gracefully if offline)
@@ -276,6 +352,76 @@ ACTIVE_TOOL_SURFACE: str = DEFAULT_TOOL_SURFACE
 ACTIVE_CODE_MODE: bool = DEFAULT_CODE_MODE_ENABLED
 ACTIVE_RESPONSE_FORMAT: str = DEFAULT_RESPONSE_FORMAT
 ACTIVE_MAX_RESPONSE_BYTES: int = DEFAULT_MAX_RESPONSE_BYTES
+ACTIVE_PROTOCOL_ERRORS: bool = os.environ.get("S7_MCP_PROTOCOL_ERRORS", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+_HARD_TOOL_ERROR_CATEGORIES: Set[str] = {
+    "transport_error",
+    "access_denied",
+    "validation_error",
+    "compile_failed",
+    "unknown_tool",
+    "sandbox_timeout",
+    "sandbox_runtime_error",
+    "sandbox_rejected",
+    "invalid_argument",
+    "io_contract_error",
+    "safety_gate_error",
+    "not_found",
+    "runtime_error",
+}
+
+
+def _should_raise_protocol_tool_error(raw_output: Any) -> bool:
+    """Return True when a compact JSON tool payload represents a hard execution error for MCP isError:true."""
+    if not isinstance(raw_output, str):
+        return False
+    stripped = raw_output.strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("ok") is False or parsed.get("success") is False:
+        # Preserve human-in-the-loop staging/approval pauses as structured non-error review payloads
+        cat = str(parsed.get("failure_category") or "").strip().lower()
+        if (
+            parsed.get("status") in (
+                "APPROVAL_REQUIRED",
+                "HUMAN_APPROVAL_REQUIRED",
+                "PENDING_APPROVAL",
+                "STAGED_AWAITING_HUMAN_APPROVAL",
+            )
+            or cat == FailureCategory.APPROVAL_REQUIRED.value
+        ):
+            return False
+        if cat in _HARD_TOOL_ERROR_CATEGORIES:
+            return True
+        if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+            return True
+    return False
+
+
+def _wrap_protocol_tool_error(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap an MCP-registered tool so hard JSON failures raise protocol ToolError(isError:true) while preserving schema."""
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        out = fn(*args, **kwargs)
+        if ACTIVE_PROTOCOL_ERRORS and _should_raise_protocol_tool_error(out):
+            logger.warning("Tool '%s' raised protocol ToolError: %s", fn.__name__, str(out)[:240])
+            raise ToolError(out)
+        return out
+
+    _wrapped.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+    _wrapped.__annotations__ = dict(getattr(fn, "__annotations__", {}))
+    return _wrapped
 
 
 def _mcp_json(
@@ -9091,7 +9237,7 @@ def s7_generate_client_config(
     surface: str = "gateway",
     enable_code_mode: bool = False,
 ) -> str:
-    """Generate drop-in MCP configs for VS Code, Antigravity, Codex, or Claude Code."""
+    """Generate drop-in MCP configs for Claude Desktop, Claude Code, VS Code, Antigravity, or Codex."""
     try:
         res = generate_client_config(
             client=client,
@@ -14214,7 +14360,15 @@ def s7_discover(
     detail: str = "compact",
     limit: int = 15,
 ) -> str:
-    """Search 40 STEP 7 tools at 3 tiers (detail='names'|'compact'|'schema' + example)."""
+    """Search 43 STEP 7 tools (names|compact|schema).
+
+    Args:
+        query: Search terms.
+        category: hw|iec|runtime|sim|safety.
+        tools: Tool names to inspect.
+        detail: names|compact|schema.
+        limit: Max rows (1-40).
+    """
     res = TOOL_CATALOG.discover(query=query, category=category, tools=tools, detail=detail, limit=limit)
     return _mcp_json(res, tool_name="s7_discover")
 
@@ -14226,7 +14380,15 @@ def s7_call(
     format: str = "auto",
     max_bytes: Optional[int] = None,
 ) -> str:
-    """Invoke any STEP 7 tool by name with optional field projection, format ('auto'|'json'|'toon'), and 4KB cap."""
+    """Run any STEP 7 tool with projection and 4KB cap.
+
+    Args:
+        tool: Tool name from s7_discover.
+        args: Tool arguments dict.
+        fields: Dot-paths to project.
+        format: auto|json|toon.
+        max_bytes: Offload byte cap.
+    """
     raw = TOOL_CATALOG.invoke_raw(tool, args or {})
     return _mcp_json(raw, tool_name=tool, max_bytes=max_bytes, format_mode=format, fields=fields)
 
@@ -14237,7 +14399,14 @@ def s7_pipeline(
     format: str = "auto",
     max_bytes: Optional[int] = None,
 ) -> str:
-    """Run multi-step STEP 7 workflows server-side in 1 turn using $step_id.field refs and halt-on-error."""
+    """Run multi-step STEP 7 workflow in 1 turn ($step.field refs).
+
+    Args:
+        steps: List of {id,tool,args}.
+        return_mode: summary|last|full.
+        format: auto|json|toon.
+        max_bytes: Offload byte cap.
+    """
     res = execute_pipeline(
         TOOL_CATALOG,
         steps=steps,
@@ -14256,7 +14425,16 @@ def s7_artifact(
     path: Optional[str] = None,
     context_lines: int = 0,
 ) -> str:
-    """Inspect offloaded >4KB artifacts safely (action='list'|'info'|'slice'|'grep'|'jq')."""
+    """Query >4KB artifacts.
+    Args:
+        action: list|info|slice|grep|jq
+        artifact_id: art_id
+        offset: pos
+        limit: max
+        pattern: regex
+        path: jq
+        context_lines: ctx
+    """
     act = (action or "info").strip().lower()
     try:
         if act == "list":
@@ -14288,7 +14466,13 @@ def s7_code_exec(
     timeout_seconds: float = 10.0,
     max_bytes: Optional[int] = None,
 ) -> str:
-    """Run opt-in AST-sandboxed Python against `s7.call(tool, **kw)` and assign output to `result`."""
+    """Run AST-sandboxed Python via s7.call(); assign output to result.
+
+    Args:
+        code: Sandboxed Python code.
+        timeout_seconds: Timeout (0.5-30s).
+        max_bytes: Offload byte cap.
+    """
     if not ACTIVE_CODE_MODE:
         return minify_json(
             {
@@ -14319,16 +14503,48 @@ def _register_resources_and_prompts(server: Any) -> None:
     server.prompt()(s7_fat_verification_loop)
 
 
+def _instantiate_mcp_server(
+    name: str,
+    *,
+    instructions: str,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    http_path: str = "/mcp",
+    stateless_http: bool = True,
+) -> Any:
+    """Instantiate MCPServer (SDK v2) or FastMCP (SDK v1) forwarding only supported transport kwargs."""
+    candidate_kwargs: Dict[str, Any] = {
+        "instructions": instructions,
+        "host": host,
+        "port": port,
+        "streamable_http_path": http_path,
+        "stateless_http": stateless_http,
+    }
+    try:
+        sig = inspect.signature(MCPServer.__init__)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        init_kwargs = candidate_kwargs if has_var_kw else {k: v for k, v in candidate_kwargs.items() if k in params}
+    except Exception:
+        init_kwargs = {"instructions": instructions}
+    return MCPServer(name, **init_kwargs)
+
+
 def create_mcp_server(
     surface: str = "gateway",
     enable_code_mode: bool = False,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    http_path: str = "/mcp",
+    stateless_http: bool = True,
 ) -> Any:
-    """Construct a 100% static, prompt-cache-safe FastMCP server for the chosen tool surface.
+    """Construct a 100% static, prompt-cache-safe MCP server (SDK v2 MCPServer / SDK v1 FastMCP).
 
     Surfaces:
-      - `gateway` (default): 4 static meta-tools (~750 tokens, ~94% upfront schema reduction).
+      - `gateway` (default): 4 static meta-tools (<600 tokens, ~96% upfront schema reduction).
         When `enable_code_mode=True`, adds static 5th tool `s7_code_exec`.
-      - `direct`: all 40 compressed orthogonal STEP 7 tools (<5,000 tokens).
+      - `direct`: all 43 compressed orthogonal STEP 7 tools.
       - `profile:authoring` | `profile:verify` | `profile:commissioning`: static role slices.
     """
     surf = (surface or "gateway").strip().lower()
@@ -14338,23 +14554,44 @@ def create_mcp_server(
             "tools via s7_call, chain multi-step workflows in 1 turn via s7_pipeline, and inspect >4KB "
             "offloaded outputs via s7_artifact."
         )
-        srv = FastMCP("simatic-s7-classic", instructions=instructions)
-        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Discover STEP 7 Tools"))(s7_discover)
-        srv.tool(annotations=make_tool_annotations(read_only=False, title="Invoke STEP 7 Tool"))(s7_call)
-        srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Multi-Step STEP 7 Pipeline"))(s7_pipeline)
-        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(s7_artifact)
+        srv = _instantiate_mcp_server(
+            "simatic-s7-classic",
+            instructions=instructions,
+            host=host,
+            port=port,
+            http_path=http_path,
+            stateless_http=stateless_http,
+        )
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Discover STEP 7 Tools"))(
+            _wrap_protocol_tool_error(s7_discover)
+        )
+        srv.tool(annotations=make_tool_annotations(read_only=False, title="Invoke STEP 7 Tool"))(
+            _wrap_protocol_tool_error(s7_call)
+        )
+        srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Multi-Step STEP 7 Pipeline"))(
+            _wrap_protocol_tool_error(s7_pipeline)
+        )
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(
+            _wrap_protocol_tool_error(s7_artifact)
+        )
         if enable_code_mode:
-            srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Sandboxed STEP 7 Code Mode"))(s7_code_exec)
+            srv.tool(annotations=make_tool_annotations(read_only=False, title="Run Sandboxed STEP 7 Code Mode"))(
+                _wrap_protocol_tool_error(s7_code_exec)
+            )
         _register_resources_and_prompts(srv)
         return srv
 
     if surf == "direct":
-        srv = FastMCP(
+        srv = _instantiate_mcp_server(
             "simatic-s7-classic",
-            instructions="Siemens STEP 7 Classic MCP (direct 40-tool surface, compact schemas, 4KB artifact governor).",
+            instructions="Siemens STEP 7 Classic MCP (direct 43-tool surface, compact schemas, 4KB artifact governor).",
+            host=host,
+            port=port,
+            http_path=http_path,
+            stateless_http=stateless_http,
         )
         for name, (fn, ann) in sorted(_DIRECT_TOOLS_MAP.items()):
-            srv.tool(annotations=ann)(fn)
+            srv.tool(annotations=ann)(_wrap_protocol_tool_error(fn))
         _register_resources_and_prompts(srv)
         return srv
 
@@ -14362,21 +14599,106 @@ def create_mcp_server(
         profile_name = surf.split(":", 1)[1].strip()
         if profile_name not in ROLE_PROFILES:
             raise ValueError(f"Unknown profile '{profile_name}'. Choose from: {', '.join(sorted(ROLE_PROFILES))}.")
-        srv = FastMCP(
+        srv = _instantiate_mcp_server(
             f"simatic-s7-classic-{profile_name}",
             instructions=f"Siemens STEP 7 Classic MCP (static '{profile_name}' role profile).",
+            host=host,
+            port=port,
+            http_path=http_path,
+            stateless_http=stateless_http,
         )
         for name in ROLE_PROFILES[profile_name]:
             if name in _DIRECT_TOOLS_MAP:
                 fn, ann = _DIRECT_TOOLS_MAP[name]
-                srv.tool(annotations=ann)(fn)
-        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(s7_artifact)
+                srv.tool(annotations=ann)(_wrap_protocol_tool_error(fn))
+        srv.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Query Offloaded Artifact"))(
+            _wrap_protocol_tool_error(s7_artifact)
+        )
         _register_resources_and_prompts(srv)
         return srv
 
     raise ValueError(
         f"Unsupported surface '{surface}'. Use 'gateway', 'direct', or 'profile:authoring|verify|commissioning'."
     )
+
+
+def run_mcp_server(
+    server: Any,
+    *,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    http_path: str = "/mcp",
+    stateless_http: bool = True,
+) -> None:
+    """Start the MCP server over STDIO (default) or Streamable HTTP across SDK v1 and SDK v2."""
+    tr = (transport or "stdio").strip().lower()
+    if tr not in ("stdio", "streamable-http"):
+        raise ValueError(f"Unsupported transport '{transport}'. Use 'stdio' or 'streamable-http'.")
+
+    norm_path = http_path if http_path.startswith("/") else f"/{http_path}"
+    run_fn = getattr(server, "run")
+    try:
+        sig = inspect.signature(run_fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except Exception:
+        params = {}
+        has_var_kw = False
+
+    if tr == "stdio":
+        logger.info(
+            "Starting SIMATIC S7 MCP server (sdk=%s, transport=stdio, surface=%s, mode=%s)",
+            MCP_SDK_FAMILY,
+            ACTIVE_TOOL_SURFACE,
+            ACTIVE_ACCESS_MODE.value,
+        )
+        if has_var_kw or "transport" in params:
+            run_fn(transport="stdio")
+        else:
+            run_fn()
+        return
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            "Streamable HTTP bound to non-loopback host '%s'. Place behind an authenticated TLS reverse proxy "
+            "or OT jump-host firewall and restrict Origin headers.",
+            host,
+        )
+
+    settings = getattr(server, "settings", None)
+    if settings is not None:
+        for attr, val in (
+            ("host", host),
+            ("port", int(port)),
+            ("streamable_http_path", norm_path),
+            ("stateless_http", bool(stateless_http)),
+        ):
+            if hasattr(settings, attr):
+                setattr(settings, attr, val)
+
+    logger.info(
+        "Starting SIMATIC S7 MCP server (sdk=%s, transport=streamable-http, url=http://%s:%s%s, stateless=%s, mode=%s)",
+        MCP_SDK_FAMILY,
+        host,
+        port,
+        norm_path,
+        stateless_http,
+        ACTIVE_ACCESS_MODE.value,
+    )
+    run_kwargs: Dict[str, Any] = {}
+    if has_var_kw or "transport" in params:
+        run_kwargs["transport"] = "streamable-http"
+    for k, v in (
+        ("host", host),
+        ("port", int(port)),
+        ("streamable_http_path", norm_path),
+        ("path", norm_path),
+        ("stateless_http", bool(stateless_http)),
+    ):
+        if k in params:
+            run_kwargs[k] = v
+    run_fn(**run_kwargs)
 
 
 def run_token_audit() -> Dict[str, Any]:
@@ -14438,8 +14760,33 @@ def run_token_audit() -> Dict[str, Any]:
     }
 
 
+def _safe_env_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer for %s=%r; falling back to %d", name, raw, default)
+        return default
+
+
+def _safe_env_transport(default: str = "stdio") -> str:
+    raw = (os.environ.get("S7_MCP_TRANSPORT") or default).strip().lower()
+    if raw in ("stdio", "streamable-http"):
+        return raw
+    logger.warning("Unsupported S7_MCP_TRANSPORT=%r; falling back to %r", raw, default)
+    return default
+
+
 # Bind module-level default `mcp` to the static prompt-cache-safe surface (default: 4-tool gateway)
-mcp = create_mcp_server(surface=ACTIVE_TOOL_SURFACE, enable_code_mode=ACTIVE_CODE_MODE)
+mcp = create_mcp_server(
+    surface=ACTIVE_TOOL_SURFACE,
+    enable_code_mode=ACTIVE_CODE_MODE,
+    host=os.environ.get("S7_MCP_HOST", "127.0.0.1") or "127.0.0.1",
+    port=_safe_env_int("S7_MCP_PORT", 8000),
+    http_path=os.environ.get("S7_MCP_HTTP_PATH", "/mcp") or "/mcp",
+)
 
 
 # ============================================================================
@@ -14447,11 +14794,11 @@ mcp = create_mcp_server(surface=ACTIVE_TOOL_SURFACE, enable_code_mode=ACTIVE_COD
 # ============================================================================
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    global ACTIVE_TOOL_SURFACE, ACTIVE_CODE_MODE, ACTIVE_RESPONSE_FORMAT, ACTIVE_MAX_RESPONSE_BYTES, mcp
+    global ACTIVE_TOOL_SURFACE, ACTIVE_CODE_MODE, ACTIVE_RESPONSE_FORMAT, ACTIVE_MAX_RESPONSE_BYTES, ACTIVE_PROTOCOL_ERRORS, mcp
 
     parser = argparse.ArgumentParser(
         prog="simatic-s7-mcp",
-        description="Production-grade, token-optimized Siemens SIMATIC STEP 7 Classic MCP Server.",
+        description="Production-grade, token-optimized Siemens SIMATIC S7 MCP Server (SDK v1+v2, STDIO + Streamable HTTP).",
     )
     parser.add_argument(
         "--mode",
@@ -14462,7 +14809,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--surface",
         default=None,
-        help="Static tool surface: gateway (default, 4 tools), direct (40 tools), or profile:authoring|verify|commissioning.",
+        help="Static tool surface: gateway (default, 4 tools), direct (43 tools), or profile:authoring|verify|commissioning.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default=_safe_env_transport("stdio"),
+        help="MCP transport protocol: stdio (default) or streamable-http (2026-07-28 spec).",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("S7_MCP_HOST", "127.0.0.1") or "127.0.0.1",
+        help="Bind host for streamable-http transport (default: 127.0.0.1 localhost-only).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=_safe_env_int("S7_MCP_PORT", 8000),
+        help="Bind port for streamable-http transport (default: 8000).",
+    )
+    parser.add_argument(
+        "--http-path",
+        default=os.environ.get("S7_MCP_HTTP_PATH", "/mcp") or "/mcp",
+        help="Endpoint path for streamable-http transport (default: /mcp).",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default=None,
+        help="Stderr logging verbosity (never writes to stdout; env: S7_LOG_LEVEL).",
+    )
+    parser.add_argument(
+        "--no-protocol-errors",
+        action="store_true",
+        default=False,
+        help="Return legacy JSON error payloads without raising MCP protocol ToolError (isError:true).",
     )
     parser.add_argument(
         "--enable-code-mode",
@@ -14491,8 +14872,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_demo.add_argument("--no-color", action="store_true", default=False, help="Disable ANSI terminal colors.")
     sub.add_parser("doctor", help="Run readiness & environment diagnostics.")
     sub.add_parser("token-audit", help="Benchmark exact MCP tools/list & resource token costs across surfaces.")
-    p_init = sub.add_parser("init-client", help="Generate drop-in MCP config for VS Code, Antigravity, Codex, or Claude Code.")
-    p_init.add_argument("--client", choices=["vscode", "antigravity", "codex", "claude", "all"], default="all")
+    p_init = sub.add_parser("init-client", help="Generate drop-in MCP config for Claude Desktop, Claude Code, VS Code, Antigravity, or Codex.")
+    p_init.add_argument("--client", choices=["claude-desktop", "vscode", "antigravity", "codex", "claude", "all"], default="all")
     p_init.add_argument("--writes-enabled", action="store_true", default=False)
 
     # Out-of-band Senior PLC Engineer CLI subcommands (NEVER exposed as MCP tools!)
@@ -14529,6 +14910,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_aud.add_argument("--log-path", default=None, help="Optional path to audit.jsonl.")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.log_level:
+        configure_stderr_logging(args.log_level)
+    if args.no_protocol_errors:
+        ACTIVE_PROTOCOL_ERRORS = False
     if args.mode:
         set_access_mode(args.mode)
     if args.surface:
@@ -14696,8 +15081,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(minify_json(res))
         return 0 if res.get("valid") else 2
 
-    mcp = create_mcp_server(surface=ACTIVE_TOOL_SURFACE, enable_code_mode=ACTIVE_CODE_MODE)
-    mcp.run()
+    mcp = create_mcp_server(
+        surface=ACTIVE_TOOL_SURFACE,
+        enable_code_mode=ACTIVE_CODE_MODE,
+        host=args.host,
+        port=args.port,
+        http_path=args.http_path,
+    )
+    run_mcp_server(
+        mcp,
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        http_path=args.http_path,
+    )
     return 0
 
 

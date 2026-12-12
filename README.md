@@ -4,11 +4,11 @@
 [![PyPI](https://img.shields.io/pypi/v/simatic-s7-classic-mcp)](https://pypi.org/project/simatic-s7-classic-mcp/)
 [![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%7C%204--tool%20gateway-purple)](https://modelcontextprotocol.io)
+[![MCP Compatible](https://img.shields.io/badge/MCP-2026--07--28%20%7C%20stdio%20%2B%20Streamable%20HTTP-purple)](https://modelcontextprotocol.io)
 
 **A pure-Python Model Context Protocol (MCP) server for Siemens S7-300, S7-400, S7-1200, S7-1500, and built-in Virtual S7 PLCs — engineered so an AI agent can never push an unverified change to a live factory controller.**
 
-Works with **Claude Code, VS Code / GitHub Copilot, Cursor, OpenAI Codex, and Google Antigravity** on **macOS, Linux, and Windows**.
+Works with **Claude for Desktop, Claude Code, VS Code / GitHub Copilot, Cursor, OpenAI Codex, and Google Antigravity** on **macOS, Linux, and Windows**. Compatible with both **MCP Python SDK v2 (`MCPServer`)** and **SDK v1 (`FastMCP`)**, with protocol-level `ToolError` (`isError: true`) reporting, strict `stderr`-only logging, and **STDIO + Streamable HTTP (`/mcp`)** transports.
 
 > **Why would any senior PLC engineer let an AI agent near a Siemens PLC?**
 > Because by default, the AI **cannot** write to a live production PLC. Every change is staged offline, checked by a lowered-IR static hazard analyzer (blocking locked E-Stop/F-block/safety-output writes and unbounded loops), tested by a bounded safety invariant prover + Virtual PLC FAT, replayed against live read-only plant I/O in shadow mode, signed out-of-band by a human engineer with **RFC 8032 Ed25519** (the MCP server holds only the public key), gated by live **machine-safe-state interlock tags**, and logged to a tamper-evident **IEC 62443 SHA-256 hash-chained audit ledger**.
@@ -76,7 +76,28 @@ No marketing fluff — here is exactly what works on each Siemens target:
 
 ## Quick Setup for AI Coding Clients (Safe Read-Only Default)
 
-All client configs start with live PLC writes **disabled** (`S7_WRITES_ENABLED=false`) and use the 4-tool static gateway (`~396` tokens upfront).
+All client configs start with live PLC writes **disabled** (`S7_WRITES_ENABLED=false`) and use the 4-tool static gateway (`513` tokens upfront, including per-parameter descriptions).
+
+### Claude for Desktop (`claude_desktop_config.json`)
+Add to your Claude for Desktop config file:
+- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Linux:** `~/.config/Claude/claude_desktop_config.json`
+- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+
+```json
+{
+  "mcpServers": {
+    "simatic-s7-classic": {
+      "command": "uvx",
+      "args": ["simatic-s7-classic-mcp", "--mode", "read-only"],
+      "env": {
+        "S7_WRITES_ENABLED": "false"
+      }
+    }
+  }
+}
+```
+Restart Claude for Desktop after saving (or generate it automatically with `simatic-s7-mcp init-client --client claude-desktop`).
 
 ### Claude Code
 ```bash
@@ -99,11 +120,31 @@ claude mcp add simatic-s7-classic -- uvx simatic-s7-classic-mcp --mode read-only
 }
 ```
 
-### Generate Configs Automatically (Claude Code, VS Code, Codex, Antigravity)
+### Generate Configs Automatically (Claude Desktop, Claude Code, VS Code, Codex, Antigravity)
 ```bash
 simatic-s7-mcp init-client --client all
 simatic-s7-mcp doctor
 ```
+
+### Debugging with MCP Inspector & Strict `stderr` Logging
+Inspect every tool, schema, resource, prompt, and protocol `ToolError` interactively with the official MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector uvx simatic-s7-classic-mcp --mode read-only --log-level INFO
+```
+All server logs route strictly to `stderr` (`--log-level DEBUG|INFO|WARNING|ERROR` or `S7_LOG_LEVEL`), keeping STDIO JSON-RPC on `stdout` 100% clean. Hard execution failures raise protocol-level MCP `ToolError` (`isError: true`) with compact JSON diagnostics inside (pass `--no-protocol-errors` if you need legacy non-error JSON responses).
+
+### Remote / OT Jump-Host Streamable HTTP (`/mcp`)
+For isolated OT engineering jump-hosts or Docker containers, run the MCP 2026-07-28 **Streamable HTTP** transport (bound to `127.0.0.1` by default):
+
+```bash
+simatic-s7-mcp --transport streamable-http --host 127.0.0.1 --port 8000 --http-path /mcp --mode read-only
+```
+> **Security Note:** Always keep `--host 127.0.0.1` unless placed behind an authenticated TLS reverse proxy (Nginx/Caddy/Traefik) with strict `Origin` allow-listing and OT firewall rules.
+
+### AI-Native Docs & Reusable Agent Skill
+- **[`llms.txt`](llms.txt)** — Machine-readable index of architecture, CLI commands, 43 tools, and Siemens S7comm rules for LLMs.
+- **[`skills/simatic-s7-plc/SKILL.md`](skills/simatic-s7-plc/SKILL.md)** — Drop-in Agent Skill teaching Claude Code, Cursor, Codex, and Antigravity the fail-closed Siemens PLC engineering and commissioning loop.
 
 <details>
 <summary><strong>Windows STEP 7 Classic + S7-PLCSIM COM Support (Optional)</strong></summary>
@@ -198,9 +239,9 @@ Large MCP servers often waste 13,000+ context tokens on upfront tool schemas. `s
 
 | Surface (`--surface`) | Exposed Tools | Upfront Schema Tokens | Reduction vs. Legacy |
 | :--- | :---: | :---: | :---: |
-| `gateway` *(default)* | 4 | **396 tokens** | **97.1%** |
-| `gateway` + `--enable-code-mode` | 5 | **473 tokens** | **96.5%** |
-| `profile:authoring` / `verify` / `commissioning` | 14–18 | 1,825–2,875 tokens | 79–87% |
+| `gateway` *(default)* | 4 | **513 tokens** *(incl. `Args:` docs)* | **96.2%** |
+| `gateway` + `--enable-code-mode` | 5 | **612 tokens** | **95.5%** |
+| `profile:authoring` / `verify` / `commissioning` | 14–18 | 1,848–2,898 tokens | 79–86% |
 | `direct` | 43 | 6,127 tokens | 55.1% |
 
 Verify locally with `simatic-s7-mcp token-audit`.

@@ -11,6 +11,13 @@ All notable changes to `simatic7-mcp` (`simatic-s7-classic-mcp`) are documented 
   - Automatic `S7_BASIC`-first TSAP ordering for `rack=0, slot=0/1` and up to 960-byte PDU negotiation.
   - Actionable S7comm item return-code diagnostics (`describe_s7_item_return_code`) translating `0x03` (PUT/GET disabled), `0x05` / `0x0A` (Optimized DB access / missing DB), and `0x8104` (classic block/SZL unavailable on S7-1200/1500).
   - `EnhancedS7LoopbackServer(..., put_get_only=True)` simulation mode for CI verification of S7-1200/1500 targets.
+- **MCP 2026-07-28 Spec Alignment & Onboarding**:
+  - Added dual MCP Python SDK v2 (`mcp.server.MCPServer`, `mcp.server.mcpserver.exceptions.ToolError`) and SDK v1 (`FastMCP`) compatibility (`mcp>=1.6.0,<3.0.0`).
+  - Added protocol-level `ToolError` (`isError: true`) wrapper at the MCP server registration boundary (preserving full compact JSON diagnostics while keeping `APPROVAL_REQUIRED` staging pauses as structured non-error results and direct Python calls backward-compatible).
+  - Enforced strict `stderr`-only structured logging (`--log-level` / `S7_LOG_LEVEL`) to guarantee clean STDIO JSON-RPC streams on `stdout`.
+  - Added **Streamable HTTP** transport (`--transport streamable-http --host 127.0.0.1 --port 8000 --http-path /mcp`) with localhost-first binding and non-loopback security warnings.
+  - Added concise `Args:` parameter descriptions on the 4+1 gateway tools (keeping upfront schema strictly `<600` tokens) and on-demand per-parameter schema descriptions in `s7_discover(detail="schema")`.
+  - Added **Claude for Desktop** (`init-client --client claude-desktop` with macOS/Linux/Windows paths), **MCP Inspector** debugging guide, root `llms.txt`, and reusable Agent Skill (`skills/simatic-s7-plc/SKILL.md`).
 - **Distribution & Open-Source Polish**:
   - Added GitHub Actions PyPI Trusted Publishing release workflow (`release.yml`), official MCP Registry manifest (`server.json`), `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub issue templates.
   - Rewrote `README.md` with safety-first positioning, honest PLC compatibility matrix, Mermaid architecture diagram, and `uvx` client configs.

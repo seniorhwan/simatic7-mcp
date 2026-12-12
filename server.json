@@ -21,6 +21,12 @@
           "name": "--mode",
           "value": "read-only",
           "description": "Access posture: read-only (safe default), read-write (offline staging), or full (requires S7_WRITES_ENABLED=true and Ed25519 approval ticket)."
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio",
+          "description": "MCP transport protocol: stdio (default) or streamable-http (2026-07-28 spec on 127.0.0.1:8000/mcp)."
         }
       ],
       "environmentVariables": [
@@ -35,6 +41,20 @@
           "name": "S7_APPROVAL_PUBLIC_KEY",
           "description": "Ed25519 public key (from `simatic-s7-mcp safety-keygen`) used by the MCP server to verify out-of-band Senior PLC Engineer approval tickets.",
           "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "S7_LOG_LEVEL",
+          "description": "Stderr-only diagnostic logging verbosity (DEBUG, INFO, WARNING, ERROR). Never writes to stdout.",
+          "isRequired": false,
+          "default": "WARNING",
+          "isSecret": false
+        },
+        {
+          "name": "S7_MCP_PROTOCOL_ERRORS",
+          "description": "Raise MCP protocol ToolError (isError: true) on hard execution failures while preserving JSON diagnostics.",
+          "isRequired": false,
+          "default": "true",
           "isSecret": false
         }
       ]

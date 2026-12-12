@@ -413,7 +413,7 @@ def run_zero_hardware_demo(*, as_json: bool = False, use_color: bool = True) -> 
         print("\n" + _c("-" * 76, "36", col))
         status_str = _c("ALL 6 STAGES VERIFIED", "1;32", col) if all_ok else _c("DEMO FAILED", "1;31", col)
         print(f"  Result: {status_str} in {total_ms} ms")
-        print("  Next step (connect to Claude Code / VS Code / Cursor / Codex):")
+        print("  Next step (connect to Claude Desktop / Claude Code / VS Code / Cursor / Codex):")
         print("    simatic-s7-mcp init-client --client all")
         print("  Or run via uvx:")
         print("    uvx simatic-s7-classic-mcp")
