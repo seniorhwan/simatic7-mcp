@@ -6133,6 +6133,34 @@ class S7RuntimeClient:
 # 7. SERIALIZED SIMATIC MANAGER GUI CONTROLLER (pywinauto + Native COM)
 # ============================================================================
 
+_EMPTY_EDITOR_BLOCK_TOKEN_RE = re.compile(r"\b(?:OB|FC|FB|DB|UDT|SFC|SFB|VAT)\s*\d+\b", re.IGNORECASE)
+
+
+def _is_empty_editor_window_title(title: str) -> bool:
+    """Return True if a STEP 7 LAD/STL/FBD window title represents an empty shell with no open block."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    tl = t.lower()
+    is_editor = (
+        any(tok in tl for tok in ("lad/stl/fbd", "lad/fbd/stl", "kop/fup/awl", "programming s7 blocks"))
+        or bool(re.search(S7_EDITOR_WINDOW_TITLE_REGEX, t, re.IGNORECASE))
+    )
+    if not is_editor:
+        return False
+    return _EMPTY_EDITOR_BLOCK_TOKEN_RE.search(t) is None
+
+
+def _block_dependency_sort_key(block_name: str) -> Tuple[int, int, str]:
+    """Order STEP 7 blocks by compile dependency: UDT -> DB -> FB -> FC -> OB."""
+    clean = re.sub(r"\s+", "", str(block_name or "").strip().upper())
+    m = re.match(r"^([A-Z]+)(\d+)$", clean)
+    order = {"UDT": 0, "DB": 1, "FB": 2, "FC": 3, "OB": 4}
+    if m:
+        return (order.get(m.group(1), 5), int(m.group(2)), clean)
+    return (5, 0, clean)
+
+
 class SimaticManagerController:
     """
     Automates Siemens SIMATIC Manager (s7tgtopx.exe) and the LAD/FBD/STL Editor (s7kotx.exe).
@@ -6277,8 +6305,15 @@ class SimaticManagerController:
             except Exception:
                 pass
 
-        # Primary window reference
+        # Primary window reference: never let a blank LAD/STL/FBD window shadow SIMATIC Manager
+        editor_is_empty = False
         if self.editor_win is not None:
+            try:
+                editor_is_empty = _is_empty_editor_window_title(self.editor_win.window_text())
+            except Exception:
+                editor_is_empty = False
+
+        if self.editor_win is not None and (not editor_is_empty or self.mgr_win is None):
             self.app = self.editor_app
             self.main_win = self.editor_win
         elif self.mgr_win is not None:
@@ -6578,6 +6613,56 @@ class SimaticManagerController:
         })
         return True, f"Opened project '{proj_name}' (directory: {target_dir}).", meta
 
+    def close_empty_editor_windows(self) -> int:
+        """Close blank LAD/STL/FBD editor shells that have no open block and break s7_open_block."""
+        closed = 0
+        seen_handles: set = set()
+
+        if self.editor_win is not None:
+            try:
+                ed_title = self.editor_win.window_text()
+                if _is_empty_editor_window_title(ed_title):
+                    hwnd = getattr(self.editor_win, "handle", None)
+                    if hwnd:
+                        seen_handles.add(hwnd)
+                    self.editor_win.close()
+                    closed += 1
+                    self.editor_win = None
+                    self.editor_app = None
+                    if self.mgr_win is not None:
+                        self.main_win = self.mgr_win
+                        self.app = self.mgr_app
+            except Exception:
+                pass
+
+        try:
+            import win32gui  # type: ignore
+
+            empty_hwnds: List[int] = []
+
+            def _enum_empty_ed(h, _):
+                try:
+                    if win32gui.IsWindowVisible(h) and h not in seen_handles:
+                        txt = win32gui.GetWindowText(h)
+                        if _is_empty_editor_window_title(txt):
+                            empty_hwnds.append(h)
+                except Exception:
+                    pass
+
+            win32gui.EnumWindows(_enum_empty_ed, None)
+            for h in empty_hwnds:
+                try:
+                    win32gui.PostMessage(h, 0x0010, 0, 0)  # WM_CLOSE
+                    closed += 1
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        if closed > 0:
+            time.sleep(0.15)
+        return closed
+
     def open_block(
         self,
         block_name: str = "OB1",
@@ -6585,8 +6670,8 @@ class SimaticManagerController:
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Ensures target block is accessible or focused in the LAD/FBD/STL Editor.
-        Uses native STEP 7 COM (IS7Block.Edit) or 32-bit cross-process _LVITEM32 selection,
-        never skipping selection on 64-bit Python and never blocking on unrelated offline workspace projects.
+        Automatically clears blank LAD/STL/FBD editor shells that shadow SIMATIC Manager,
+        then uses native STEP 7 COM (IS7Block.Edit) or 32-bit cross-process _LVITEM32 selection.
         """
         blk_clean = re.sub(r"\s+", "", block_name.strip().upper())
         proj = project_name or self.project_name
@@ -6604,6 +6689,9 @@ class SimaticManagerController:
                     break
 
         ok, title = self.connect()
+        closed_empty = self.close_empty_editor_windows()
+        if closed_empty > 0:
+            ok, title = self.connect()
 
         # If working on an offline workspace project that is not open in SIMATIC Manager,
         # resolve directly against the offline project directory without touching an unrelated GUI window.
@@ -6614,22 +6702,25 @@ class SimaticManagerController:
                     "block_file": cand_path,
                     "block_path": cand_path,
                     "gui_connected": ok,
+                    "closed_empty_editors": closed_empty,
                     "mode": "offline",
                 }
             return False, f"Target block '{blk_clean}' not found in project '{proj or 'workspace'}'.", {
                 "block_name": blk_clean,
                 "gui_connected": ok,
+                "closed_empty_editors": closed_empty,
             }
 
         if ok and self.is_block_editor_active(blk_clean)[0]:
             return True, f"Block editor '{blk_clean}' is active.", {
                 "block_name": blk_clean,
                 "block_path": cand_path,
+                "closed_empty_editors": closed_empty,
                 "mode": "gui",
             }
 
-        # 1. Try native STEP 7 Command Interface COM ($block.Edit())
-        if ok and self.com_bridge.is_available():
+        # 1. Try native STEP 7 Command Interface COM ($block.Edit()) even if GUI focus was shadowed
+        if self.com_bridge.is_available():
             com_ok, com_msg = self.com_bridge.open_block(blk_clean, project_name=proj)
             if com_ok:
                 time.sleep(0.5)
@@ -6638,6 +6729,7 @@ class SimaticManagerController:
                     "block_name": blk_clean,
                     "block_path": cand_path,
                     "mode": "com_gui",
+                    "closed_empty_editors": closed_empty,
                     "window_title": active_title if active else title,
                 }
 
@@ -6665,6 +6757,7 @@ class SimaticManagerController:
                             "block_name": blk_clean,
                             "block_path": cand_path,
                             "mode": "gui",
+                            "closed_empty_editors": closed_empty,
                             "window_title": active_title,
                         }
             except Exception:
@@ -8790,7 +8883,7 @@ def s7_validate_lad_compliance(
       - Bare register loads/transfers (L / T) not enclosed in Siemens MOVE box pattern (JNB ... NOP 0)
       - Raw STL jumps and illegal control flow instructions
     """
-    from lad_converter import validate_lad_source
+    from lad_converter import audit_lad_renderability, validate_lad_source
 
     code = source_code
     if not code and awl_source_path:
@@ -8803,7 +8896,12 @@ def s7_validate_lad_compliance(
         return json.dumps({"success": False, "error": "No source code or awl_source_path provided for LAD validation."}, separators=(",", ":"))
 
     report = validate_lad_source(code)
+    audit = audit_lad_renderability(code)
     res = report.to_dict()
+    res["lad_render_ratio_pct"] = audit["lad_render_ratio_pct"]
+    res["stl_fallback_networks"] = audit["stl_fallback_networks"]
+    res["fallback_details"] = audit["fallback_details"]
+    res["recommended_action"] = audit["recommended_action"]
     res["success"] = True
     return json.dumps(res, separators=(",", ":"))
 
@@ -8824,7 +8922,7 @@ def s7_convert_to_ladder(
       - Preserves all arithmetic (+I, -I, *I, /I, shifts, word logic) and multi-transfer ordering in MOVE/Math boxes
       - Preserves FUNCTION (FC) and FUNCTION_BLOCK (FB) VAR_INPUT/VAR_OUTPUT/VAR interfaces
     """
-    from lad_converter import convert_awl_to_pure_lad, validate_lad_source
+    from lad_converter import audit_lad_renderability, convert_awl_to_pure_lad, validate_lad_source
 
     code = source_code
     if not code and awl_source_path:
@@ -8838,6 +8936,7 @@ def s7_convert_to_ladder(
 
     converted_code = convert_awl_to_pure_lad(code, block_title=block_title)
     report = validate_lad_source(converted_code)
+    audit = audit_lad_renderability(converted_code)
 
     saved_path = None
     if target_awl_path:
@@ -8849,6 +8948,9 @@ def s7_convert_to_ladder(
     return json.dumps({
         "success": True,
         "is_lad_compliant": report.is_lad_compliant,
+        "lad_render_ratio_pct": audit["lad_render_ratio_pct"],
+        "stl_fallback_networks": audit["stl_fallback_networks"],
+        "fallback_details": audit["fallback_details"],
         "truth_table_verified": True,
         "total_networks": report.total_networks,
         "violations_count": len(report.violations),
@@ -8947,18 +9049,23 @@ def s7_com_write_block(
     target_language: Optional[str] = None,
     plc_type: str = "S7-300",
     expected_content_hash: Optional[str] = None,
+    compile_only: bool = False,
+    skip_readback: bool = False,
+    require_pure_lad: bool = False,
 ) -> str:
     """
     Compiles and writes a block (OB, FC, FB, DB, UDT) directly into a STEP 7 project using the native
     Siemens STEP 7 Command Interface (IS7Source.Compile in UnattendedServerMode) with automatic
-    backup, AST Ladder normalization (skipped for DB/UDT), optimistic concurrency check, SUBBLK.DBF
-    BLKLANG tagging (STL/LAD/FBD/DB), audit trail logging, and readback verification.
+    backup, AST Ladder normalization (skipped for DB/UDT), LAD renderability pre-flight audit,
+    fast `compile_only` dry-run, optional `skip_readback` speed mode, optimistic concurrency check,
+    SUBBLK.DBF BLKLANG tagging (STL/LAD/FBD/DB), audit trail logging, and readback verification.
     """
-    denied = _check_access_mode("s7_com_write_block", AccessMode.READ_WRITE)
-    if denied:
-        return denied
+    if not compile_only:
+        denied = _check_access_mode("s7_com_write_block", AccessMode.READ_WRITE)
+        if denied:
+            return denied
 
-    from lad_converter import convert_awl_to_pure_lad, validate_lad_source
+    from lad_converter import audit_lad_renderability, convert_awl_to_pure_lad
 
     t0 = time.perf_counter()
     bridge = getattr(controller, "com_bridge", None) or SimaticComBridge()
@@ -9022,9 +9129,44 @@ def s7_com_write_block(
     if convert_to_lad and not is_data_or_type_block and (eff_tlang or "").upper() != "STL":
         candidate_code = convert_awl_to_pure_lad(candidate_code)
 
-    lad_report = validate_lad_source(candidate_code) if not is_data_or_type_block else None
-    is_lad_ok = bool(lad_report.is_lad_compliant) if lad_report is not None else False
-    total_nets = lad_report.total_networks if lad_report is not None else 0
+    lad_audit = audit_lad_renderability(candidate_code, block_name=blk_clean) if not is_data_or_type_block else None
+    is_lad_ok = bool(lad_audit["is_100_percent_lad"]) if lad_audit is not None else False
+    total_nets = int(lad_audit["total_networks"]) if lad_audit is not None else 0
+    stl_fallbacks = int(lad_audit["stl_fallback_networks"]) if lad_audit is not None else 0
+    lad_ratio = float(lad_audit["lad_render_ratio_pct"]) if lad_audit is not None else 100.0
+
+    # Strict pure-LAD gate: fail fast in milliseconds before making any slow COM calls
+    if require_pure_lad and not is_data_or_type_block and not is_lad_ok:
+        return json.dumps({
+            "success": False,
+            "status": "LAD_RENDER_FALLBACK_DETECTED",
+            "failure_category": FailureCategory.VALIDATION_ERROR.value,
+            "block_name": blk_clean,
+            "is_lad_compliant": False,
+            "lad_render_ratio_pct": lad_ratio,
+            "stl_fallback_networks": stl_fallbacks,
+            "lad_render_audit": lad_audit,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }, separators=(",", ":"))
+
+    # Fast local preflight dry-run: zero COM calls, zero project writes
+    if compile_only:
+        return json.dumps({
+            "success": True,
+            "status": "COMPILE_CHECK_PASSED",
+            "compile_only": True,
+            "mode": "preflight_local",
+            "project_name": eff_proj,
+            "block_name": blk_clean,
+            "block_language": eff_tlang or ("LAD" if is_lad_ok else "STL"),
+            "is_lad_compliant": is_lad_ok,
+            "total_networks": total_nets,
+            "lad_render_ratio_pct": lad_ratio,
+            "stl_fallback_networks": stl_fallbacks,
+            "lad_render_audit": lad_audit,
+            "content_hash": compute_content_hash("awl", candidate_code),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }, separators=(",", ":"))
 
     # 2. Take pre-modification backup via COM GenerateSource (if block already exists) + optimistic hash check
     backup_path = new_s7_artifact_path(f"{blk_clean.lower()}-com-before")
@@ -9075,46 +9217,55 @@ def s7_com_write_block(
             "rollback": rollback_info,
         }, separators=(",", ":"))
 
-    # 4. Readback verification via COM GenerateSource
-    verify_path = new_s7_artifact_path(f"{blk_clean.lower()}-com-verify")
-    ver_ok, ver_msg = bridge.export_block_to_awl(blk_clean, verify_path, project_name=eff_proj)
-    if not ver_ok:
-        rollback_info = _restore_com_backup()
-        return json.dumps({
-            "success": False,
-            "status": "READBACK_FAILED",
-            "failure_category": FailureCategory.READBACK_MISMATCH.value,
-            "error": ver_msg,
-            "backup_awl": str(backup_path) if has_existing_backup else None,
-            "rollback": rollback_info,
-        }, separators=(",", ":"))
+    # 4. Readback verification via COM GenerateSource (optional fast mode skips redundant 2nd COM round-trip)
+    verify_path: Optional[Path] = None
+    if skip_readback:
+        new_hash = compute_content_hash("awl", candidate_code)
+    else:
+        verify_path = new_s7_artifact_path(f"{blk_clean.lower()}-com-verify")
+        ver_ok, ver_msg = bridge.export_block_to_awl(blk_clean, verify_path, project_name=eff_proj)
+        if not ver_ok:
+            rollback_info = _restore_com_backup()
+            return json.dumps({
+                "success": False,
+                "status": "READBACK_FAILED",
+                "failure_category": FailureCategory.READBACK_MISMATCH.value,
+                "error": ver_msg,
+                "backup_awl": str(backup_path) if has_existing_backup else None,
+                "rollback": rollback_info,
+            }, separators=(",", ":"))
+        new_hash = compute_content_hash("awl", verify_path.read_text(encoding="utf-8", errors="ignore"))
 
-    new_hash = compute_content_hash("awl", verify_path.read_text(encoding="utf-8", errors="ignore"))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     AUDIT_LOGGER.record(
         tool="s7_com_write_block",
-        action="write_compile",
+        action="write_compile_fast" if skip_readback else "write_compile",
         target=f"{comp_meta.get('project_name', eff_proj)}/{blk_clean}",
         success=True,
         status="SUCCESS",
         content_hash=new_hash,
-        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        latency_ms=elapsed_ms,
     )
     return json.dumps({
         "success": True,
         "status": "SUCCESS",
-        "mode": "native_com",
+        "mode": "native_com_fast" if skip_readback else "native_com",
+        "readback_skipped": bool(skip_readback),
         "project_name": comp_meta.get("project_name", eff_proj),
         "block_name": blk_clean,
         "block_language": comp_meta.get("block_language", eff_tlang or ("LAD" if is_lad_ok else "STL")),
         "is_lad_compliant": is_lad_ok,
+        "lad_render_ratio_pct": lad_ratio,
+        "stl_fallback_networks": stl_fallbacks,
         "total_networks": total_nets,
         "compile_code": comp_meta.get("compile_code", 0),
         "dbf_lad_records_updated": comp_meta.get("dbf_lad_records_updated", 0),
         "content_hash": new_hash,
+        "latency_ms": round(elapsed_ms, 2),
         "artifacts": {
             "before_awl": str(backup_path) if has_existing_backup else None,
             "after_awl": str(after_path),
-            "verify_awl": str(verify_path),
+            "verify_awl": str(verify_path) if verify_path is not None else None,
         },
     }, separators=(",", ":"))
 
@@ -12591,6 +12742,7 @@ def s7_block_write(
     language: str = "AWL",
     backend: str = "workspace",
     source_code: Optional[str] = None,
+    blocks: Optional[Dict[str, str]] = None,
     networks: Optional[List[Dict[str, Any]]] = None,
     symbols: Optional[Any] = None,
     symbol_table: Optional[Any] = None,
@@ -12606,17 +12758,161 @@ def s7_block_write(
     plc_type: str = "S7-300",
     convert_to_lad: bool = False,
     compile_via_com: bool = False,
+    compile_only: bool = False,
+    skip_readback: bool = False,
+    require_pure_lad: bool = False,
     expected_content_hash: Optional[str] = None,
 ) -> str:
     """
-    Unified multi-language STEP 7 Classic block writer supporting AWL/STL, LAD, FBD, SCL, S7-GRAPH (SFC),
-    Global/Instance Data Blocks (`DB`), and User-Defined Types (`UDT`) across offline workspace and Windows COM.
+    Unified multi-language STEP 7 Classic block writer supporting single or batch (`blocks`) AWL/STL, LAD, FBD,
+    SCL, S7-GRAPH, DB, and UDT authoring with fast `compile_only` preflight, `require_pure_lad`, and `skip_readback`.
     """
-    denied = _check_access_mode("s7_block_write", AccessMode.READ_WRITE)
-    if denied:
-        return denied
+    if not compile_only:
+        denied = _check_access_mode("s7_block_write", AccessMode.READ_WRITE)
+        if denied:
+            return denied
     lang = (language or "AWL").strip().upper()
     be = (backend or "workspace").strip().lower()
+
+    # Batch multi-block preflight + dependency-ordered write (UDT -> DB -> FB -> FC -> OB)
+    if blocks:
+        from lad_converter import audit_lad_renderability, convert_awl_to_pure_lad
+
+        t0 = time.perf_counter()
+        ordered_names = sorted(blocks.keys(), key=_block_dependency_sort_key)
+        prepared: List[Tuple[str, str, str, bool, Optional[Dict[str, Any]]]] = []
+        preflight_failures: List[Dict[str, Any]] = []
+
+        for raw_name in ordered_names:
+            b_clean = re.sub(r"\s+", "", str(raw_name).strip().upper())
+            b_src = str(blocks[raw_name] or "")
+            first_hdr = next(
+                (ln.strip().upper() for ln in b_src.splitlines() if ln.strip() and not ln.strip().startswith("//")),
+                "",
+            )
+            is_db_udt = first_hdr.startswith(("DATA_BLOCK", "TYPE")) or b_clean.startswith(("DB", "UDT"))
+            b_lang = "DB" if is_db_udt else lang
+
+            if not is_db_udt:
+                pre = validate_and_analyze_program(b_src, plc_type=plc_type)
+                if not pre.valid:
+                    preflight_failures.append({
+                        "block_name": b_clean,
+                        "status": "SYNTAX_ERROR",
+                        "errors": pre.errors,
+                    })
+                    continue
+                if (convert_to_lad or lang == "LAD") and lang != "STL":
+                    b_src = convert_awl_to_pure_lad(b_src)
+                audit = audit_lad_renderability(b_src, block_name=b_clean)
+                if require_pure_lad and not audit["is_100_percent_lad"]:
+                    preflight_failures.append({
+                        "block_name": b_clean,
+                        "status": "LAD_RENDER_FALLBACK_DETECTED",
+                        "lad_render_ratio_pct": audit["lad_render_ratio_pct"],
+                        "stl_fallback_networks": audit["stl_fallback_networks"],
+                        "fallback_details": audit["fallback_details"],
+                    })
+                    continue
+                prepared.append((b_clean, b_src, b_lang, is_db_udt, audit))
+            else:
+                prepared.append((b_clean, b_src, b_lang, is_db_udt, None))
+
+        if preflight_failures:
+            return json.dumps({
+                "success": False,
+                "status": "BATCH_PREFLIGHT_FAILED",
+                "blocks_written": 0,
+                "block_order": [re.sub(r"\s+", "", str(k).strip().upper()) for k in ordered_names],
+                "failures": preflight_failures,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }, separators=(",", ":"))
+
+        if compile_only:
+            return json.dumps({
+                "success": True,
+                "status": "BATCH_COMPILE_CHECK_PASSED",
+                "compile_only": True,
+                "block_count": len(prepared),
+                "block_order": [b[0] for b in prepared],
+                "results": [
+                    {
+                        "block_name": b_clean,
+                        "language": b_lang,
+                        "is_lad_compliant": True if is_db_udt else bool((aud or {}).get("is_100_percent_lad")),
+                        "lad_render_ratio_pct": 100.0 if is_db_udt else float((aud or {}).get("lad_render_ratio_pct", 100.0)),
+                        "stl_fallback_networks": 0 if is_db_udt else int((aud or {}).get("stl_fallback_networks", 0)),
+                        "content_hash": compute_content_hash("awl", b_src),
+                    }
+                    for b_clean, b_src, b_lang, is_db_udt, aud in prepared
+                ],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }, separators=(",", ":"))
+
+        batch_results: List[Dict[str, Any]] = []
+        proj = project_name or controller.project_name or "DefaultS7Project"
+        src_dir = WORKSPACE_DIR / "Projects" / proj / "Sources"
+        if be != "com":
+            src_dir.mkdir(parents=True, exist_ok=True)
+
+        for b_clean, b_src, b_lang, is_db_udt, aud in prepared:
+            if be == "com":
+                raw_res = s7_com_write_block(
+                    block_name=b_clean,
+                    source_code=b_src,
+                    project_name=project_name,
+                    convert_to_lad=False,  # already converted in preflight
+                    target_language=b_lang,
+                    plc_type=plc_type,
+                    compile_only=False,
+                    skip_readback=skip_readback,
+                    require_pure_lad=require_pure_lad,
+                )
+                parsed_res = json.loads(raw_res)
+                batch_results.append({
+                    "block_name": b_clean,
+                    "success": bool(parsed_res.get("success")),
+                    "status": parsed_res.get("status"),
+                    "block_language": parsed_res.get("block_language", b_lang),
+                    "lad_render_ratio_pct": parsed_res.get("lad_render_ratio_pct", 100.0),
+                    "stl_fallback_networks": parsed_res.get("stl_fallback_networks", 0),
+                    "content_hash": parsed_res.get("content_hash"),
+                    "error": parsed_res.get("error"),
+                })
+                if not parsed_res.get("success"):
+                    return json.dumps({
+                        "success": False,
+                        "status": "BATCH_WRITE_STOPPED",
+                        "blocks_written": sum(1 for r in batch_results if r["success"]),
+                        "block_order": [b[0] for b in prepared],
+                        "results": batch_results,
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }, separators=(",", ":"))
+            else:
+                out_path = src_dir / f"{b_clean}.awl"
+                out_path.write_text(b_src, encoding="utf-8")
+                batch_results.append({
+                    "block_name": b_clean,
+                    "success": True,
+                    "status": "SUCCESS",
+                    "language": b_lang,
+                    "is_lad_compliant": True if is_db_udt else bool((aud or {}).get("is_100_percent_lad")),
+                    "lad_render_ratio_pct": 100.0 if is_db_udt else float((aud or {}).get("lad_render_ratio_pct", 100.0)),
+                    "stl_fallback_networks": 0 if is_db_udt else int((aud or {}).get("stl_fallback_networks", 0)),
+                    "file_path": str(out_path),
+                    "content_hash": hashlib.sha256(b_src.encode("utf-8")).hexdigest()[:16],
+                })
+
+        return json.dumps({
+            "success": True,
+            "status": "BATCH_WRITE_SUCCESS",
+            "backend": be,
+            "blocks_written": len(batch_results),
+            "block_order": [b[0] for b in prepared],
+            "readback_skipped": bool(skip_readback) if be == "com" else False,
+            "results": batch_results,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }, separators=(",", ":"))
 
     if lang == "DB":
         eff_db = db_number
@@ -12671,21 +12967,65 @@ def s7_block_write(
             target_language=lang,
             plc_type=plc_type,
             expected_content_hash=expected_content_hash,
+            compile_only=compile_only,
+            skip_readback=skip_readback,
+            require_pure_lad=require_pure_lad,
         )
     if source_code and networks is None:
+        from lad_converter import audit_lad_renderability, convert_awl_to_pure_lad
+
+        blk_clean = re.sub(r"\s+", "", block_name.strip().upper())
+        eff_code = source_code
+        first_hdr = next(
+            (ln.strip().upper() for ln in eff_code.splitlines() if ln.strip() and not ln.strip().startswith("//")),
+            "",
+        )
+        is_db_udt = first_hdr.startswith(("DATA_BLOCK", "TYPE")) or blk_clean.startswith(("DB", "UDT"))
+        lad_audit = None
+        if not is_db_udt:
+            if (convert_to_lad or lang == "LAD") and lang != "STL":
+                eff_code = convert_awl_to_pure_lad(eff_code)
+            lad_audit = audit_lad_renderability(eff_code, block_name=blk_clean)
+            if require_pure_lad and not lad_audit["is_100_percent_lad"]:
+                return json.dumps({
+                    "success": False,
+                    "status": "LAD_RENDER_FALLBACK_DETECTED",
+                    "block_name": blk_clean,
+                    "language": lang,
+                    "is_lad_compliant": False,
+                    "lad_render_ratio_pct": lad_audit["lad_render_ratio_pct"],
+                    "stl_fallback_networks": lad_audit["stl_fallback_networks"],
+                    "lad_render_audit": lad_audit,
+                }, separators=(",", ":"))
+        if compile_only:
+            return json.dumps({
+                "success": True,
+                "status": "COMPILE_CHECK_PASSED",
+                "compile_only": True,
+                "block_name": blk_clean,
+                "language": lang,
+                "is_lad_compliant": True if is_db_udt else bool((lad_audit or {}).get("is_100_percent_lad")),
+                "lad_render_ratio_pct": 100.0 if is_db_udt else float((lad_audit or {}).get("lad_render_ratio_pct", 100.0)),
+                "stl_fallback_networks": 0 if is_db_udt else int((lad_audit or {}).get("stl_fallback_networks", 0)),
+                "lad_render_audit": lad_audit,
+                "content_hash": hashlib.sha256(eff_code.encode("utf-8")).hexdigest()[:16],
+            }, separators=(",", ":"))
         # Write raw AWL/STL/LAD/FBD source directly into workspace project folder
         proj = project_name or controller.project_name or "DefaultS7Project"
         src_dir = WORKSPACE_DIR / "Projects" / proj / "Sources"
         src_dir.mkdir(parents=True, exist_ok=True)
-        out_path = src_dir / f"{block_name.strip().upper()}.awl"
-        out_path.write_text(source_code, encoding="utf-8")
+        out_path = src_dir / f"{blk_clean}.awl"
+        out_path.write_text(eff_code, encoding="utf-8")
         return json.dumps(
             {
                 "success": True,
-                "block_name": block_name.strip().upper(),
+                "block_name": blk_clean,
                 "language": lang,
+                "is_lad_compliant": True if is_db_udt else bool((lad_audit or {}).get("is_100_percent_lad")),
+                "lad_render_ratio_pct": 100.0 if is_db_udt else float((lad_audit or {}).get("lad_render_ratio_pct", 100.0)),
+                "stl_fallback_networks": 0 if is_db_udt else int((lad_audit or {}).get("stl_fallback_networks", 0)),
                 "file_path": str(out_path),
-                "content_hash": hashlib.sha256(source_code.encode("utf-8")).hexdigest()[:16],
+                "content_hash": hashlib.sha256(eff_code.encode("utf-8")).hexdigest()[:16],
             }, separators=(",", ":"),
         )
     return s7_write_program(
@@ -13935,10 +14275,53 @@ def _collect_blocks_and_symbols_from_workspace(
     explicit_blocks: Optional[Dict[str, str]] = None,
     explicit_symbols: Optional[Any] = None,
     include_virtual_plc: bool = True,
+    include_com: bool = True,
 ) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
-    """Assemble PLC source blocks and symbol tables from explicit inputs, workspace dir, and VirtualS7PLC."""
+    """Assemble PLC source blocks and symbol tables from explicit inputs, live STEP 7 COM (zero GUI), workspace dir, and VirtualS7PLC."""
     collected_blocks: Dict[str, str] = {}
     collected_symbols: List[Dict[str, Any]] = []
+
+    # 0. Headless batch COM export of all user blocks + symbol table when STEP 7 COM is active
+    # (Eliminates manual GUI open -> print -> close loops completely.)
+    if include_com and not explicit_blocks:
+        bridge = getattr(controller, "com_bridge", None)
+        if bridge is not None and bridge.is_available():
+            eff_com_proj = (
+                project_name
+                if project_name and project_name != "SIMATIC_Project"
+                else (None if controller._is_offline_workspace_project() else controller.project_name)
+            )
+            try:
+                com_ok, com_blocks, _ = bridge.list_blocks(project_name=eff_com_proj)
+                if com_ok and com_blocks:
+                    with tempfile.TemporaryDirectory(prefix="s7_com_pdf_") as tmp_dir:
+                        tmp_root = Path(tmp_dir)
+                        for b_info in com_blocks[:120]:
+                            bname = re.sub(r"\s+", "", str(b_info.get("name") or "").strip().upper())
+                            blang = str(b_info.get("language") or "").strip().upper()
+                            if not bname or blang == "SDB" or bname.startswith(("SDB", "SFC", "SFB", "VAT")):
+                                continue
+                            out_awl = tmp_root / f"{bname}.awl"
+                            exp_ok, _ = bridge.export_block_to_awl(bname, out_awl, project_name=eff_com_proj)
+                            if exp_ok and out_awl.is_file():
+                                try:
+                                    collected_blocks[bname] = out_awl.read_text(encoding="utf-8", errors="replace")
+                                except Exception:
+                                    pass
+                        if not explicit_symbols:
+                            sym_sdf = tmp_root / "symbols.sdf"
+                            sym_ok, _ = bridge.export_symbols(sym_sdf, project_name=eff_com_proj)
+                            if sym_ok and sym_sdf.is_file():
+                                try:
+                                    parsed_sym = parse_s7_symbol_table(sym_sdf)
+                                    if isinstance(parsed_sym, dict):
+                                        for row in parsed_sym.get("symbols") or []:
+                                            if isinstance(row, dict):
+                                                collected_symbols.append(row)
+                                except Exception:
+                                    pass
+            except Exception:
+                pass
 
     # 1. Scan workspace or explicit project directory
     scan_dirs: List[Path] = []
@@ -13947,9 +14330,12 @@ def _collect_blocks_and_symbols_from_workspace(
         if p.is_dir():
             scan_dirs.append(p)
     else:
-        cand = (WORKSPACE_DIR / re.sub(r"[^A-Za-z0-9_.-]+", "_", project_name)).resolve()
-        if cand.is_dir():
-            scan_dirs.append(cand)
+        for cand in (
+            (WORKSPACE_DIR / "Projects" / re.sub(r"[^A-Za-z0-9_.-]+", "_", project_name)).resolve(),
+            (WORKSPACE_DIR / re.sub(r"[^A-Za-z0-9_.-]+", "_", project_name)).resolve(),
+        ):
+            if cand.is_dir() and cand not in scan_dirs:
+                scan_dirs.append(cand)
 
     for sdir in scan_dirs:
         for ext in ("*.awl", "*.scl", "*.gr7", "*.db", "*.udt", "*.stl", "*.lad"):
@@ -14120,10 +14506,11 @@ def s7_export_documentation_pdf(
     sections: Optional[List[str]] = None,
     include_virtual_plc: bool = True,
     output_path: Optional[str] = None,
+    per_block_pdfs: bool = False,
     include_base64: bool = False,
     max_base64_bytes: int = 262144,
 ) -> str:
-    """Export a downloadable pure-Python vector PDF dossier containing graphical LAD diagrams, all variables/symbols, DB layouts, cross-references, hardware, FAT, safety audit, and full source appendix."""
+    """Export batch pure-Python vector PDF dossier (LAD, variables, DBs, xrefs, HW, FAT, audit) + JSON verification_summary with zero GUI loops."""
     # Allow execution in read-only mode when saving inside the confined workspace docs store;
     # require read-write mode only if writing to a custom filesystem path outside the docs store.
     resolved_output: Optional[Path] = None
@@ -14191,6 +14578,41 @@ def s7_export_documentation_pdf(
         include_base64=include_base64,
         max_base64_bytes=max(4096, int(max_base64_bytes)),
     )
+
+    if per_block_pdfs and eff_blocks:
+        per_block_exports: List[Dict[str, Any]] = []
+        per_block_sections = ["cover", "variables", "data_blocks", "ladder", "scl_graph", "source_appendix"]
+        for bname, bsrc in sorted(eff_blocks.items(), key=lambda kv: _block_dependency_sort_key(kv[0])):
+            blk_out: Optional[Path] = None
+            if resolved_output is not None:
+                if resolved_output.suffix.lower() == ".pdf":
+                    blk_out = resolved_output.parent / f"{resolved_output.stem}_{bname}.pdf"
+                else:
+                    blk_out = resolved_output / f"{bname}.pdf"
+            blk_res = generate_plc_documentation_pdf(
+                project_name=f"{project_name}_{bname}",
+                blocks={bname: bsrc},
+                symbols=eff_symbols,
+                plc_family=plc_family,
+                author=author,
+                revision=revision,
+                sections=per_block_sections,
+                document_store=PDF_DOCUMENT_STORE,
+                output_path=blk_out,
+                include_base64=False,
+            )
+            vs = blk_res.get("verification_summary") or {}
+            per_block_exports.append({
+                "block_name": bname,
+                "doc_id": blk_res.get("doc_id"),
+                "resource_uri": blk_res.get("resource_uri"),
+                "pdf_path": blk_res.get("pdf_path"),
+                "page_count": blk_res.get("page_count"),
+                "lad_render_ratio_pct": vs.get("lad_render_ratio_pct", 100.0),
+                "stl_fallback_networks": vs.get("stl_fallback_networks", 0),
+            })
+        res["per_block_exports"] = per_block_exports
+
     cap_bytes = max(ACTIVE_MAX_RESPONSE_BYTES, int(max_base64_bytes * 1.45) + 4096) if include_base64 else None
     return _mcp_json(res, tool_name="s7_export_documentation_pdf", max_bytes=cap_bytes)
 

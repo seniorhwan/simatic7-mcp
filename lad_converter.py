@@ -63,6 +63,13 @@ ARITH_AND_DATA_OPCODES = {
     "ITB", "BTI", "BTD", "ITD", "DTB", "DTR", "RND", "TRUNC", "RND+", "RND-", "CAW", "CAD",
     "INC", "DEC", "TAK", "PUSH", "POP", "ENT", "LEAVE", "+",
 }
+STL_ONLY_OPCODES = {
+    "OPN", "CDB",
+    "LAR1", "LAR2", "TAR1", "TAR2", "+AR1", "+AR2",
+    "BEC", "BEU", "BE",
+    "TAK", "PUSH", "POP", "ENT", "LEAVE",
+}
+_INDIRECT_POINTER_RE = re.compile(r"\[\s*(?:AR[12]\s*,|[A-Za-z]+\s*\d+)", re.IGNORECASE)
 EDGE_OPCODES = {"FP", "FN"}
 XOR_BASIC_OPCODES = {"X", "XN"}
 XOR_PAREN_OPCODES = {"X(", "XN("}
@@ -1015,6 +1022,71 @@ def validate_network_lad_compliance(net_idx: int, net: Dict[str, Any]) -> List[L
                     )
                 )
 
+    # Rule 6: STL-only opcodes & indirect address-register pointer syntax that never render in LAD
+    stl_only_hits = [
+        raw
+        for op, operand, raw in parsed_insts
+        if op in STL_ONLY_OPCODES or (operand and _INDIRECT_POINTER_RE.search(operand))
+    ]
+    if stl_only_hits:
+        violations.append(
+            LADViolation(
+                network_index=net_idx,
+                network_title=title,
+                rule_name="STL_Only_Opcode_Rule",
+                reason=(
+                    "STL-only instruction or indirect pointer addressing detected "
+                    "(e.g. OPN, LAR1/LAR2, TAR1/TAR2, BEC/BEU, TAK/PUSH/POP, or [AR1,P#...]). "
+                    "STEP 7 Classic forces this network to display as STL."
+                ),
+                offending_instructions=stl_only_hits,
+                suggested_fix="Replace indirect/register STL instructions with fully qualified DB operands (DBx.DBWy) and standard LAD contacts/boxes.",
+            )
+        )
+
+    # Rule 7: Chained arithmetic/conversion opcodes inside a single network
+    math_box_ops = [
+        raw
+        for op, _, raw in parsed_insts
+        if op in ARITH_AND_DATA_OPCODES and op not in STL_ONLY_OPCODES
+    ]
+    if len(math_box_ops) > 1:
+        violations.append(
+            LADViolation(
+                network_index=net_idx,
+                network_title=title,
+                rule_name="Chained_Math_Box_Rule",
+                reason=(
+                    f"Found {len(math_box_ops)} arithmetic/conversion instructions in one network. "
+                    "STEP 7 Classic LAD math boxes accept only one operation per box (IN1, IN2 -> OUT); chained math forces STL fallback."
+                ),
+                offending_instructions=math_box_ops,
+                suggested_fix="Split each arithmetic operation into its own JNB ... NOP 0 network using a TEMP/MW intermediate variable.",
+            )
+        )
+
+    # Rule 8: S5 Timer box NOP 0 pin padding check
+    for t_idx, (op, operand, raw) in enumerate(parsed_insts):
+        if op in TIMER_OPCODES:
+            trailing = parsed_insts[t_idx + 1:]
+            nop_count = sum(1 for t_op, t_arg, _ in trailing if t_op == "NOP" and t_arg == "0")
+            # A canonical LAD S5 timer box fills 4 trailing slots (R, BI, BCD, Q) with NOP 0 or pin bindings
+            if nop_count < 4 and len(trailing) < 4:
+                violations.append(
+                    LADViolation(
+                        network_index=net_idx,
+                        network_title=title,
+                        rule_name="Timer_NOP_Padding_Rule",
+                        reason=(
+                            f"S5 Timer instruction '{op} {operand}' has only {nop_count} trailing NOP 0 placeholders "
+                            "and insufficient pin bindings. STEP 7 Classic LAD requires 4 trailing pin/NOP 0 slots after S5 timers."
+                        ),
+                        offending_instructions=[raw],
+                        suggested_fix="Pad unused S5 Timer pins (R, BI, BCD, Q) with 4 sequential 'NOP 0;' lines after the timer opcode.",
+                    )
+                )
+            break
+
     return violations
 
 
@@ -1036,6 +1108,54 @@ def validate_lad_source(awl_code: str) -> LADValidationReport:
         compliant_networks=compliant,
         violations=all_violations,
     )
+
+
+def audit_lad_renderability(awl_code: str, block_name: str = "") -> Dict[str, Any]:
+    """Audit whether every network in an AWL block will render as pure LAD in STEP 7 Classic.
+
+    Returns a compact, agent-friendly renderability summary highlighting any networks
+    that would silently fall back to STL in the STEP 7 LAD/STL/FBD editor or PDF export.
+    """
+    report = validate_lad_source(awl_code)
+    by_net: Dict[int, Dict[str, Any]] = {}
+    for v in report.violations:
+        entry = by_net.setdefault(
+            v.network_index,
+            {
+                "network_index": v.network_index,
+                "network_title": v.network_title,
+                "render_mode": "STL_FALLBACK",
+                "rules": [],
+                "reasons": [],
+                "suggested_fixes": [],
+            },
+        )
+        if v.rule_name not in entry["rules"]:
+            entry["rules"].append(v.rule_name)
+        if v.reason not in entry["reasons"]:
+            entry["reasons"].append(v.reason)
+        if v.suggested_fix not in entry["suggested_fixes"]:
+            entry["suggested_fixes"].append(v.suggested_fix)
+
+    total = report.total_networks
+    pure_lad = report.compliant_networks
+    stl_fallback = max(0, total - pure_lad)
+    ratio = 100.0 if total == 0 else round((pure_lad / total) * 100.0, 1)
+
+    return {
+        "block_name": block_name,
+        "is_100_percent_lad": report.is_lad_compliant,
+        "total_networks": total,
+        "pure_lad_networks": pure_lad,
+        "stl_fallback_networks": stl_fallback,
+        "lad_render_ratio_pct": ratio,
+        "fallback_details": [by_net[k] for k in sorted(by_net)],
+        "recommended_action": (
+            "Ready for 100% pure LAD rendering in STEP 7 Classic."
+            if report.is_lad_compliant
+            else f"{stl_fallback} network(s) will fall back to STL in STEP 7 Classic; fix or convert before writing."
+        ),
+    }
 
 
 # ============================================================================
@@ -1137,6 +1257,20 @@ def convert_awl_to_pure_lad(
         # Pass through CALL networks intact (only normalizing any invalid jump labels)
         if any(op in ("CALL", "UC", "CC") for _, op, _ in parsed):
             net_lines = [f"      {raw.strip()}" for raw in instructions if raw.strip()]
+            new_networks.append({
+                "title": base_title,
+                "comment": comment,
+                "lines": net_lines,
+            })
+            continue
+
+        # Pass through canonical Siemens LAD SR/RS flip-flop box networks intact
+        parsed_for_sr = [(op, operand, f"{op} {operand}".strip()) for _, op, operand in parsed]
+        sr_coils = [inst for inst in parsed_for_sr if inst[0] in COIL_OPCODES]
+        if _is_canonical_sr_rs_box(parsed_for_sr, sr_coils):
+            net_lines = [_format_inst_line(op, operand, lbl) for lbl, op, operand in parsed]
+            if not any(op == "NOP" and operand == "0" for _, op, operand in parsed[-1:]):
+                net_lines.append("      NOP   0;")
             new_networks.append({
                 "title": base_title,
                 "comment": comment,

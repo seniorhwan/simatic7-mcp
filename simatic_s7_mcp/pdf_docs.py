@@ -670,7 +670,7 @@ def _clean_operand(op: str) -> str:
 def _parse_network_instructions(lines: Sequence[str]) -> List[Tuple[str, str, str]]:
     out: List[Tuple[str, str, str]] = []
     for raw in lines:
-        code = raw.split("//", 1)[0].strip()
+        code = raw.split("//", 1)[0].strip().rstrip(";").strip()
         if not code or code.startswith("(*") or code.upper() in ("BEGIN", "NETWORK", "END_ORGANIZATION_BLOCK", "END_FUNCTION", "END_FUNCTION_BLOCK"):
             continue
         if code.upper().startswith(("TITLE", "VERSION", "AUTHOR", "FAMILY", "NAME")):
@@ -693,10 +693,14 @@ def parse_block_for_lad_diagrams(block_name: str, source_code: str) -> List[_LAD
     converted_flag = False
     if _lad is not None:
         try:
-            conv_src, _ = _lad.convert_awl_to_pure_lad(source_code, default_block_header=f"FUNCTION {block_name} : VOID")
-            if conv_src and "NETWORK" in conv_src.upper():
-                working_src = conv_src
+            rep = _lad.validate_lad_source(source_code)
+            if rep.is_lad_compliant:
                 converted_flag = True
+            else:
+                conv_src = _lad.convert_awl_to_pure_lad(source_code)
+                if conv_src and "NETWORK" in conv_src.upper():
+                    working_src = conv_src
+                    converted_flag = True
         except Exception:
             working_src = source_code
 
@@ -1455,6 +1459,10 @@ def generate_plc_documentation_pdf(
     db_layouts: Dict[str, List[Dict[str, Any]]] = {}
     lad_blocks: List[Tuple[str, List[_LADNetworkModel]]] = []
     scl_graph_blocks: List[Tuple[str, str, str]] = []
+    audited_networks = 0
+    pure_lad_networks = 0
+    stl_fallback_networks = 0
+    stl_fallback_blocks: List[Dict[str, Any]] = []
 
     for bname, src in sorted(eff_blocks.items()):
         lang = detect_block_language(bname, src)
@@ -1473,6 +1481,27 @@ def generate_plc_documentation_pdf(
         elif lang in ("SCL", "GRAPH"):
             scl_graph_blocks.append((bname, lang, src))
         else:
+            if _lad is not None and hasattr(_lad, "audit_lad_renderability"):
+                try:
+                    blk_audit = _lad.audit_lad_renderability(src, block_name=bname)
+                    audited_networks += int(blk_audit.get("total_networks", 0))
+                    pure_lad_networks += int(blk_audit.get("pure_lad_networks", 0))
+                    fb_cnt = int(blk_audit.get("stl_fallback_networks", 0))
+                    stl_fallback_networks += fb_cnt
+                    if fb_cnt > 0:
+                        rules_hit = sorted({
+                            r
+                            for d in (blk_audit.get("fallback_details") or [])
+                            for r in (d.get("rules") or [])
+                        })
+                        stl_fallback_blocks.append({
+                            "block": bname,
+                            "stl_fallback_networks": fb_cnt,
+                            "lad_render_ratio_pct": float(blk_audit.get("lad_render_ratio_pct", 0.0)),
+                            "rules": rules_hit,
+                        })
+                except Exception:
+                    pass
             nets = parse_block_for_lad_diagrams(bname, src)
             if nets:
                 lad_blocks.append((bname, nets))
@@ -1480,6 +1509,7 @@ def generate_plc_documentation_pdf(
                 scl_graph_blocks.append((bname, lang, src))
 
     total_lad_networks = sum(len(nets) for _, nets in lad_blocks)
+    lad_render_ratio_pct = 100.0 if audited_networks == 0 else round((pure_lad_networks / audited_networks) * 100.0, 1)
     call_edges = extract_call_graph(eff_blocks)
 
     # Run static safety & cross-reference analysis automatically if not supplied
@@ -1922,6 +1952,27 @@ def generate_plc_documentation_pdf(
     page_count = len(builder.pages)
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
 
+    double_coil_alerts = sum(
+        1
+        for info in xref_map.values()
+        if isinstance(info, dict) and len(info.get("writes") or info.get("write_locations") or []) > 1
+    )
+    static_hazards_count = len((eff_static or {}).get("hazards") or [])
+    verification_summary: Dict[str, Any] = {
+        "text_verification_passed": (stl_fallback_networks == 0 and double_coil_alerts == 0),
+        "lad_render_ratio_pct": lad_render_ratio_pct,
+        "pure_lad_networks": pure_lad_networks,
+        "stl_fallback_networks": stl_fallback_networks,
+        "stl_fallback_blocks": stl_fallback_blocks,
+        "blocks_documented": sorted(eff_blocks.keys()),
+        "variables_count": len(norm_symbols) + len(local_vars),
+        "global_symbols_count": len(norm_symbols),
+        "local_variables_count": len(local_vars),
+        "data_blocks_count": len(db_layouts),
+        "double_coil_alerts": double_coil_alerts,
+        "static_hazards_count": static_hazards_count,
+    }
+
     result: Dict[str, Any] = {
         "ok": True,
         "success": True,
@@ -1941,8 +1992,9 @@ def generate_plc_documentation_pdf(
             "data_blocks": len(db_layouts),
             "cross_references": len(xref_map),
             "call_edges": len(call_edges),
-            "static_hazards": len((eff_static or {}).get("hazards") or []),
+            "static_hazards": static_hazards_count,
         },
+        "verification_summary": verification_summary,
     }
 
     if document_store is not None:
