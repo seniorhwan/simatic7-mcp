@@ -310,22 +310,25 @@ class TestPhysicalPlcProtocolAndHistorian(unittest.TestCase):
             "s7_plc_diagnose_faults",
             "s7_collect_plc_data",
         )
+        def _is_read_only(ann) -> bool:
+            if isinstance(ann, dict):
+                return bool(ann.get("readOnlyHint", ann.get("read_only_hint")))
+            return bool(getattr(ann, "read_only_hint", getattr(ann, "readOnlyHint", False)))
+
         if hasattr(srv.DIRECT_MCP, "_tool_manager"):
             tools = {t.name: t.annotations for t in srv.DIRECT_MCP._tool_manager.list_tools()}
             for name in expected:
                 self.assertIn(name, tools, f"Missing registered MCP tool: {name}")
                 ann = tools[name]
                 self.assertIsNotNone(ann, f"Missing annotations on {name}")
-                ro = ann.readOnlyHint if hasattr(ann, "readOnlyHint") else ann.get("readOnlyHint")
-                self.assertTrue(ro)
+                self.assertTrue(_is_read_only(ann), f"Expected readOnlyHint=True on {name}, got {ann!r}")
         else:
             tools_map = getattr(srv.DIRECT_MCP, "_tools", {})
             for name in expected:
                 self.assertIn(name, tools_map, f"Missing registered MCP tool: {name}")
                 ann = tools_map[name].get("annotations")
                 self.assertIsNotNone(ann, f"Missing annotations on {name}")
-                ro = ann.readOnlyHint if hasattr(ann, "readOnlyHint") else ann.get("readOnlyHint")
-                self.assertTrue(ro)
+                self.assertTrue(_is_read_only(ann), f"Expected readOnlyHint=True on {name}, got {ann!r}")
 
     def test_plc_data_collector_sanitize_name(self) -> None:
         self.assertEqual(PLCDataCollector._sanitize_name("../../etc/passwd"), "etc_passwd")

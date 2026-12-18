@@ -131,11 +131,21 @@ class TestMCP2026Compliance(unittest.TestCase):
         with self.assertRaises(ValueError):
             srv.run_mcp_server(MockV2Server(), transport="sse-deprecated")
 
+    @staticmethod
+    def _get_registered_tool_fn(server_obj, name: str):
+        tool_mgr = getattr(server_obj, "_tool_manager", None)
+        if tool_mgr is not None and hasattr(tool_mgr, "list_tools"):
+            for tool in tool_mgr.list_tools():
+                if tool.name == name:
+                    return tool.fn
+            raise KeyError(f"Tool '{name}' not found in _tool_manager")
+        return server_obj._tools[name]["fn"]
+
     def test_protocol_tool_error_boundary_and_direct_compat(self):
         gw = srv.create_mcp_server("gateway", enable_code_mode=True)
-        registered_call = gw._tools["s7_call"]["fn"]
-        registered_artifact = gw._tools["s7_artifact"]["fn"]
-        registered_code_exec = gw._tools["s7_code_exec"]["fn"]
+        registered_call = self._get_registered_tool_fn(gw, "s7_call")
+        registered_artifact = self._get_registered_tool_fn(gw, "s7_artifact")
+        registered_code_exec = self._get_registered_tool_fn(gw, "s7_code_exec")
 
         # Direct Python call remains backward-compatible and returns JSON string
         direct_raw = srv.s7_call(tool="s7_nonexistent_tool_xyz", args={})
@@ -182,6 +192,38 @@ class TestMCP2026Compliance(unittest.TestCase):
             self.assertFalse(json.loads(res)["ok"])
         finally:
             srv.ACTIVE_PROTOCOL_ERRORS = prev_pe
+
+        # When real MCP SDK (v1 or v2) is installed, also verify end-to-end async protocol dispatch
+        if srv.MCP_SDK_AVAILABLE and hasattr(gw, "call_tool") and hasattr(gw, "read_resource"):
+            import asyncio
+
+            async def _verify_protocol():
+                with self.assertRaises(srv.ToolError):
+                    await gw.call_tool("s7_call", {"tool": "s7_nonexistent_tool_xyz", "args": {}})
+                pdf_call = await gw.call_tool(
+                    "s7_call",
+                    {
+                        "tool": "s7_export_documentation_pdf",
+                        "args": {
+                            "project_name": "ProtocolPDFCheck",
+                            "blocks": {"OB1": "NETWORK\nA I 0.0\n= Q 0.0"},
+                        },
+                    },
+                )
+                if hasattr(pdf_call, "content"):
+                    content_list = pdf_call.content
+                elif isinstance(pdf_call, tuple) and pdf_call and isinstance(pdf_call[0], list):
+                    content_list = pdf_call[0]
+                else:
+                    content_list = pdf_call
+                pdf_meta = json.loads(content_list[0].text)
+                self.assertTrue(pdf_meta["ok"])
+                res_items = await gw.read_resource(pdf_meta["resource_uri"])
+                raw_pdf = res_items[0].content if hasattr(res_items[0], "content") else res_items[0]
+                self.assertIsInstance(raw_pdf, bytes)
+                self.assertTrue(raw_pdf.startswith(b"%PDF-1.4\n"))
+
+            asyncio.run(_verify_protocol())
 
     def test_stdio_stdout_cleanliness_and_stderr_logging(self):
         stdout_buf = io.StringIO()
