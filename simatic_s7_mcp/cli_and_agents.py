@@ -179,6 +179,7 @@ def run_doctor(
             "s7_1200_1500_put_get": True,
             "streamable_http_transport": True,
             "protocol_tool_errors": True,
+            "pdf_vector_documentation_export": True,
             "live_simatic_com_automation": is_windows and (native_bridge.is_file() or has_syswow_ps),
             "live_plcsim_s7prosim": is_windows and (native_bridge.is_file() or has_syswow_ps),
             "pywinauto_available": has_pywinauto,

@@ -20,32 +20,38 @@
 
 ## Static 4-Tool Progressive Gateway (Default Surface)
 
-Instead of loading 43 upfront tool schemas (~13.6k tokens unoptimized), the default `--surface gateway` exposes 4 cache-static meta-tools (~510 tokens, >96% reduction):
+Instead of loading 44 upfront tool schemas (~13.6k tokens unoptimized), the default `--surface gateway` exposes 4 cache-static meta-tools (~513 tokens, >96% reduction):
 
-- `s7_discover(query, category, tools, detail, limit)`: Search 43 tools at 3 tiers (`names`, `compact` TOON table, or `schema` with parameter descriptions and examples).
+- `s7_discover(query, category, tools, detail, limit)`: Search 44 tools at 3 tiers (`names`, `compact` TOON table, or `schema` with parameter descriptions and examples).
 - `s7_call(tool, args, fields, format, max_bytes)`: Invoke any underlying STEP 7 / S7comm tool with field projection and 4 KB artifact cap.
 - `s7_pipeline(steps, return_mode, format, max_bytes)`: Chain multi-step workflows server-side in one turn with `$step_id.field` variable references and halt-on-error.
 - `s7_artifact(action, artifact_id, offset, limit, pattern, path, context_lines)`: Inspect offloaded >4 KB responses (`list`, `info`, `slice`, `grep`, `jq`).
 - `s7_code_exec(code, timeout_seconds, max_bytes)`: Opt-in 5th tool (`--enable-code-mode`) running AST-sandboxed Python against `s7.call(...)`.
 
-Alternative static surfaces: `--surface direct` (43 tools) or `--surface profile:authoring|verify|commissioning`.
+Alternative static surfaces: `--surface direct` (44 tools) or `--surface profile:authoring|verify|commissioning`.
 
-## Underlying 43 Tools by Domain
+## Underlying 44 Tools by Domain
 
 - **OT Safety Gate (3)**: `s7_safety_evaluate_change`, `s7_safety_shadow_replay`, `s7_safety_policy_status`
 - **Environment, Scaffold & Hardware (11)**: `s7_doctor`, `s7_workspace_status`, `s7_generate_client_config`, `s7_project_scaffold`, `s7_project_browse`, `s7_hw_catalog_search`, `s7_hw_configure_station`, `s7_hw_manage_module`, `s7_hw_validate_and_verify_io`, `s7_hw_cfg_io`, `s7_hw_compile_station`
 - **IEC 61131-3 Authoring & Build (8)**: `s7_block_read`, `s7_block_write`, `s7_block_manage`, `s7_block_convert`, `s7_block_validate`, `s7_symbols_manage`, `s7_analyze_program`, `s7_project_build_and_check`
 - **Virtual PLC, Simulation & FAT (9)**: `s7_verify_load_project`, `s7_verify_debug`, `s7_verify_io_and_force`, `s7_verify_trace`, `s7_verify_inject_fault`, `s7_verify_run_fat`, `s7_plcsim_control`, `s7_plcsim_run_scenario`, `s7_run_closed_loop_sim`
-- **Live PLC Commissioning & Historian (12)**: `s7_plc_diagnose_connectivity`, `s7_plc_diagnose_faults`, `s7_plc_diff_online_offline`, `s7_plc_read`, `s7_plc_write`, `s7_plc_cpu_control`, `s7_plc_snapshot_and_restore_db`, `s7_plc_deploy_program`, `s7_plc_rollback`, `s7_plc_block_ops`, `s7_collect_plc_data`, `s7_generate_handover_package`
+- **Live PLC Commissioning, Historian & PDF Documentation (13)**: `s7_plc_diagnose_connectivity`, `s7_plc_diagnose_faults`, `s7_plc_diff_online_offline`, `s7_plc_read`, `s7_plc_write`, `s7_plc_cpu_control`, `s7_plc_snapshot_and_restore_db`, `s7_plc_deploy_program`, `s7_plc_rollback`, `s7_plc_block_ops`, `s7_collect_plc_data`, `s7_generate_handover_package`, `s7_export_documentation_pdf`
 
-## MCP Resources (5) & Prompts (4)
+## Downloadable Vector PLC Documentation PDFs (Zero Dependencies)
 
-- Resources: `s7://catalog/modules`, `s7://reference/iec-61131-3`, `s7://workspace/status`, `s7://reference/szl-event-codes`, `s7://artifacts/{artifact_id}`
+- Tool: `s7_export_documentation_pdf(...)` generates a complete pure-Python PDF 1.4 engineering dossier containing Cover & KPIs, native PDF Outlines/Bookmarks, Hardware Rack & I/O Contract, Global Symbol Table + per-block local variable interfaces (`VAR_INPUT`/`VAR_OUTPUT`/`VAR_IN_OUT`/`VAR`/`VAR_TEMP`), Data Block & UDT exact S7 `byte.bit` offsets, Cross-Reference Matrix (with `DOUBLE COIL` alerts) & Block Call Graph, **true vector graphical Ladder Diagrams (LAD/KOP)** on A4 Landscape pages, SCL/S7-GRAPH/FBD logic, Static Safety Audit / FAT Certificate / IEC 62443 Audit Chain (secret-redacted), and full verbatim source appendix with SHA-256 hashes.
+- Download paths: Saved PDF file path on disk + binary MCP Resource `s7://documents/{doc_id}.pdf` (`mime_type="application/pdf"`) + optional inline `include_base64=True` (guarded by `max_base64_bytes`, default `262144`). Works safely in `--mode read-only` when saving inside the confined workspace `docs/` store.
+
+## MCP Resources (6) & Prompts (4)
+
+- Resources: `s7://catalog/modules`, `s7://reference/iec-61131-3`, `s7://workspace/status`, `s7://reference/szl-event-codes`, `s7://artifacts/{artifact_id}`, `s7://documents/{doc_id}.pdf` (binary `application/pdf`)
 - Prompts: `s7_autonomous_project_pipeline`, `s7_safe_commissioning_checklist`, `s7_fault_triage_playbook`, `s7_fat_verification_loop`
 
 ## CLI Subcommands
 
 - `simatic-s7-mcp demo [--json] [--no-color]`: 6-stage zero-hardware industrial safety & Virtual PLC demo.
+- `simatic-s7-mcp export-pdf [--project <name>] [--project-dir <dir>] [--output <file.pdf>] [--demo]`: Generate a complete vector PLC documentation PDF dossier from CLI.
 - `simatic-s7-mcp doctor`: Environment, SDK family, transport, and safety posture diagnostics.
 - `simatic-s7-mcp token-audit`: Exact `tools/list` and resource token benchmark.
 - `simatic-s7-mcp init-client --client claude-desktop|claude|vscode|antigravity|codex|all`: Generate client configs.

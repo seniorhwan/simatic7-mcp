@@ -46,7 +46,7 @@ class TestSurfaceTokenBudgetsAndPromptCacheStability(unittest.TestCase):
     def test_direct_surface_has_40_tools_and_compressed_under_6000_tokens(self) -> None:
         direct_srv = srv.create_mcp_server("direct", False)
         stats = measure_surface_tokens(direct_srv, compressed_schema=True)
-        self.assertEqual(stats["tool_count"], 43)
+        self.assertEqual(stats["tool_count"], 44)
         self.assertLess(stats["est_tokens"], 6400, f"Direct surface exceeded budget: {stats}")
 
     def test_static_role_profiles_under_2600_tokens(self) -> None:

@@ -713,7 +713,7 @@ class TestAuditRemediationsAndAnnotations(unittest.TestCase):
         self.assertEqual(calls, ["import_station_cfg"])
 
     def test_every_registered_mcp_tool_has_annotations(self):
-        for server_obj, expected_count in ((SERVER.mcp, 4), (SERVER.DIRECT_MCP, 43)):
+        for server_obj, expected_count in ((SERVER.mcp, 4), (SERVER.DIRECT_MCP, 44)):
             if hasattr(server_obj, "_tool_manager"):
                 tools = server_obj._tool_manager.list_tools()
                 self.assertEqual(len(tools), expected_count)

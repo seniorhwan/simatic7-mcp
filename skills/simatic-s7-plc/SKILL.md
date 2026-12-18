@@ -50,3 +50,17 @@ The default MCP surface exposes 4 cache-static gateway tools (`s7_discover`, `s7
    - Call `s7_safety_evaluate_change` to run lowered-IR static hazard analysis + bounded safety invariant prover + fuzzer and mint a `change_request_id`.
    - Call `s7_safety_shadow_replay` to capture read-only live PLC I/O and replay it against an isolated `VirtualS7PLC` clone (zero writes to the physical PLC).
    - Hand off `change_request_id` to the human engineer for out-of-band Ed25519 approval; only after receiving their single-use `approval_ticket` (and verifying safe-state standstill interlocks) call `s7_plc_deploy_program`.
+
+## 5. Exporting Complete Downloadable PLC Documentation PDFs
+
+When the user asks to **document a PLC program** or **download a PDF** with ladder diagrams, variables, DB layouts, cross-references, and audit evidence:
+
+1. **Generate the full engineering dossier**: Call `s7_export_documentation_pdf` (works even in `--mode read-only` when saving inside the confined workspace `docs/` store; zero third-party dependencies).
+   - Pass explicit `blocks` and `symbols` if documenting in-memory/uploaded code, or pass `project_name` / `project_dir` (and `include_virtual_plc=true`) to auto-collect everything from the workspace and active VirtualS7PLC.
+   - By default, all sections are included: Cover & KPIs, native PDF Bookmarks, Hardware Rack & I/O Contract, Global Symbol Table + per-block local variables (`VAR_INPUT`/`VAR_OUTPUT`/`VAR_IN_OUT`/`VAR`/`VAR_TEMP`), Data Block & UDT exact S7 `byte.bit` memory maps, Cross-Reference Matrix (with `DOUBLE COIL` alerts) & Block Call Graph, **true vector graphical Ladder Diagrams (LAD/KOP)** on A4 Landscape sheets, SCL/S7-GRAPH/FBD logic, Static Safety Audit / FAT Certificate / IEC 62443 Audit Chain (secret-redacted), and full verbatim source appendix.
+2. **Deliver the PDF to the user**:
+   - Return the saved `pdf_path`, `doc_id`, `sha256`, `page_count`, and the binary MCP resource URI `s7://documents/{doc_id}.pdf` (`mime_type="application/pdf"`).
+   - If the MCP client supports reading binary resources, read `s7://documents/{doc_id}.pdf` directly to obtain raw `%PDF-1.4` bytes.
+   - If the client cannot fetch binary resources and needs inline transfer, re-run with `include_base64=true` (guarded by `max_base64_bytes`, default `262144`).
+   - You can also pass `generate_pdf=true` to `s7_generate_handover_package` to emit Markdown, JSON, and PDF together.
+

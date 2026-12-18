@@ -161,6 +161,8 @@ from simatic_s7_mcp import (
     render_human_review_dossier,
     run_shadow_replay,
     run_zero_hardware_demo,
+    PDFDocumentStore,
+    generate_plc_documentation_pdf,
 )
 
 # Ensure standard I/O encoding is UTF-8 for MCP stdio transport
@@ -347,6 +349,7 @@ except ImportError:
 WORKSPACE_DIR = Path.home() / "Documents" / "Codex-Simatic7"
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 ARTIFACT_STORE = ArtifactStore(WORKSPACE_DIR / ".s7_artifacts")
+PDF_DOCUMENT_STORE = PDFDocumentStore(WORKSPACE_DIR / "docs")
 
 ACTIVE_TOOL_SURFACE: str = DEFAULT_TOOL_SURFACE
 ACTIVE_CODE_MODE: bool = DEFAULT_CODE_MODE_ENABLED
@@ -13926,6 +13929,88 @@ def s7_plc_block_ops(
     )
 
 
+def _collect_blocks_and_symbols_from_workspace(
+    project_name: str,
+    project_dir: Optional[str] = None,
+    explicit_blocks: Optional[Dict[str, str]] = None,
+    explicit_symbols: Optional[Any] = None,
+    include_virtual_plc: bool = True,
+) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Assemble PLC source blocks and symbol tables from explicit inputs, workspace dir, and VirtualS7PLC."""
+    collected_blocks: Dict[str, str] = {}
+    collected_symbols: List[Dict[str, Any]] = []
+
+    # 1. Scan workspace or explicit project directory
+    scan_dirs: List[Path] = []
+    if project_dir:
+        p = Path(project_dir).expanduser().resolve()
+        if p.is_dir():
+            scan_dirs.append(p)
+    else:
+        cand = (WORKSPACE_DIR / re.sub(r"[^A-Za-z0-9_.-]+", "_", project_name)).resolve()
+        if cand.is_dir():
+            scan_dirs.append(cand)
+
+    for sdir in scan_dirs:
+        for ext in ("*.awl", "*.scl", "*.gr7", "*.db", "*.udt", "*.stl", "*.lad"):
+            for fp in sorted(sdir.rglob(ext))[:100]:
+                if fp.is_file() and fp.stat().st_size <= 512 * 1024:
+                    bname = fp.stem.upper()
+                    try:
+                        collected_blocks.setdefault(bname, fp.read_text(encoding="utf-8", errors="replace"))
+                    except Exception:
+                        pass
+        for sym_ext in ("*.sdf", "*.csv"):
+            for fp in sorted(sdir.rglob(sym_ext))[:10]:
+                if fp.is_file() and fp.stat().st_size <= 256 * 1024:
+                    try:
+                        parsed_sym = parse_s7_symbol_table(fp)
+                        if isinstance(parsed_sym, dict):
+                            for row in parsed_sym.get("symbols") or []:
+                                if isinstance(row, dict):
+                                    collected_symbols.append(row)
+                    except Exception:
+                        pass
+
+    # 2. Merge VirtualS7PLC & Verification Studio loaded state when requested
+    if include_virtual_plc:
+        for bname, bval in getattr(VIRTUAL_PLC, "blocks", {}).items():
+            if isinstance(bval, str) and bval.strip():
+                collected_blocks.setdefault(str(bname), bval)
+            elif isinstance(bval, dict) and isinstance(bval.get("source"), str):
+                collected_blocks.setdefault(str(bname), bval["source"])
+        if _VERIFICATION_STUDIO_SESSION is not None:
+            for bname, bsrc in getattr(_VERIFICATION_STUDIO_SESSION, "block_sources", {}).items():
+                if isinstance(bsrc, str) and bsrc.strip():
+                    collected_blocks.setdefault(str(bname), bsrc)
+        v_syms = getattr(VIRTUAL_PLC, "symbols", None)
+        if isinstance(v_syms, dict):
+            for sym_name, sym_info in v_syms.items():
+                if isinstance(sym_info, dict):
+                    collected_symbols.append({"symbol": sym_name, **sym_info})
+                else:
+                    collected_symbols.append({"symbol": sym_name, "address": str(sym_info)})
+
+    # 3. Explicit caller blocks & symbols take highest precedence
+    if explicit_blocks:
+        for bname, src in explicit_blocks.items():
+            if src is not None:
+                collected_blocks[str(bname)] = str(src)
+    if explicit_symbols:
+        if isinstance(explicit_symbols, list):
+            for row in explicit_symbols:
+                if isinstance(row, dict):
+                    collected_symbols.append(row)
+        elif isinstance(explicit_symbols, dict):
+            for k, v in explicit_symbols.items():
+                if isinstance(v, dict):
+                    collected_symbols.append({"symbol": k, **v})
+                else:
+                    collected_symbols.append({"symbol": k, "address": str(v)})
+
+    return collected_blocks, collected_symbols
+
+
 @mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Generate Autonomous Commissioning Handover Package"))
 def s7_generate_handover_package(
     project_name: str,
@@ -13937,8 +14022,9 @@ def s7_generate_handover_package(
     online_diff: Optional[Dict[str, Any]] = None,
     output_dir: Optional[str] = None,
     include_inline_markdown: bool = False,
+    generate_pdf: bool = False,
 ) -> str:
-    """Export signed Markdown/JSON commissioning handover dossier and audit ledger."""
+    """Export signed Markdown/JSON (and optional vector PDF) commissioning handover dossier and audit ledger."""
     denied = _check_access_mode("s7_generate_handover_package", AccessMode.READ_WRITE)
     if denied:
         return denied
@@ -13974,13 +14060,34 @@ def s7_generate_handover_package(
     written = pkg.get("written_files") or {}
     md_path = written.get("markdown_path") or pkg.get("markdown_path")
     js_path = written.get("json_path") or pkg.get("json_path")
-    if include_inline_markdown:
-        return _mcp_json(
-            {"success": True, "markdown_path": md_path, "json_path": js_path, **pkg},
-            tool_name="s7_generate_handover_package",
+
+    pdf_meta: Optional[Dict[str, Any]] = None
+    if generate_pdf:
+        c_blocks, c_syms = _collect_blocks_and_symbols_from_workspace(project_name, include_virtual_plc=True)
+        pdf_meta = generate_plc_documentation_pdf(
+            project_name=project_name,
+            blocks=c_blocks,
+            symbols=c_syms,
+            hw_validation=hw_val,
+            io_contract=io_contract_report,
+            build_report=eff_build,
+            static_audit=static_audit,
+            fat_certificate=eff_cert,
+            audit_chain=AuditLogger.verify_chain(AUDIT_LOGGER.log_path),
+            transactions=txs,
+            document_store=PDF_DOCUMENT_STORE,
+            output_path=out_path,
         )
+
+    if include_inline_markdown:
+        out_full = {"success": True, "markdown_path": md_path, "json_path": js_path, **pkg}
+        if pdf_meta:
+            out_full["pdf_path"] = pdf_meta.get("pdf_path")
+            out_full["doc_id"] = pdf_meta.get("doc_id")
+            out_full["pdf_resource_uri"] = pdf_meta.get("resource_uri")
+        return _mcp_json(out_full, tool_name="s7_generate_handover_package")
     art = ARTIFACT_STORE.store(pkg, tool_name="s7_generate_handover_package")
-    compact_pkg = {
+    compact_pkg: Dict[str, Any] = {
         "success": True,
         "project_name": project_name,
         "markdown_path": md_path,
@@ -13991,7 +14098,101 @@ def s7_generate_handover_package(
         "artifact_id": art["artifact_id"],
         "resource_uri": art["resource_uri"],
     }
+    if pdf_meta:
+        compact_pkg["pdf_path"] = pdf_meta.get("pdf_path")
+        compact_pkg["doc_id"] = pdf_meta.get("doc_id")
+        compact_pkg["pdf_resource_uri"] = pdf_meta.get("resource_uri")
+        compact_pkg["pdf_pages"] = pdf_meta.get("page_count")
+        compact_pkg["pdf_size_bytes"] = pdf_meta.get("size_bytes")
     return _mcp_json(compact_pkg, tool_name="s7_generate_handover_package")
+
+
+@mcp.tool(annotations=make_tool_annotations(read_only=True, idempotent=True, title="Export Full PLC Documentation PDF"))
+def s7_export_documentation_pdf(
+    project_name: str = "SIMATIC_Project",
+    blocks: Optional[Dict[str, str]] = None,
+    symbols: Optional[Any] = None,
+    project_dir: Optional[str] = None,
+    station_name: Optional[str] = None,
+    plc_family: str = "S7-300",
+    author: str = "SIMATIC7-MCP Engineering Agent",
+    revision: str = "Rev 1.0",
+    sections: Optional[List[str]] = None,
+    include_virtual_plc: bool = True,
+    output_path: Optional[str] = None,
+    include_base64: bool = False,
+    max_base64_bytes: int = 262144,
+) -> str:
+    """Export a downloadable pure-Python vector PDF dossier containing graphical LAD diagrams, all variables/symbols, DB layouts, cross-references, hardware, FAT, safety audit, and full source appendix."""
+    # Allow execution in read-only mode when saving inside the confined workspace docs store;
+    # require read-write mode only if writing to a custom filesystem path outside the docs store.
+    resolved_output: Optional[Path] = None
+    if output_path:
+        cand = Path(output_path).expanduser().resolve()
+        docs_root = PDF_DOCUMENT_STORE.root
+        try:
+            cand.relative_to(docs_root)
+            in_confined_docs = True
+        except ValueError:
+            in_confined_docs = False
+        if not in_confined_docs:
+            denied = _check_access_mode("s7_export_documentation_pdf", AccessMode.READ_WRITE)
+            if denied:
+                return denied
+        resolved_output = cand
+
+    eff_blocks, eff_symbols = _collect_blocks_and_symbols_from_workspace(
+        project_name=project_name,
+        project_dir=project_dir,
+        explicit_blocks=blocks,
+        explicit_symbols=symbols,
+        include_virtual_plc=include_virtual_plc,
+    )
+
+    hw_val = None
+    if station_name and station_name in HW_STATIONS:
+        hw_val = HW_STATIONS[station_name].validate()
+    elif HW_STATIONS:
+        first_station = sorted(HW_STATIONS.keys())[0]
+        hw_val = HW_STATIONS[first_station].validate()
+
+    eff_cert = None
+    if _VERIFICATION_STUDIO_SESSION is not None and getattr(_VERIFICATION_STUDIO_SESSION, "project_fingerprint", None):
+        eff_cert = FAT_GATE_LEDGER.get_certificate(str(_VERIFICATION_STUDIO_SESSION.project_fingerprint))
+    elif FAT_GATE_LEDGER.list_certificates():
+        eff_cert = FAT_GATE_LEDGER.list_certificates()[0]
+
+    posture = SAFETY_GATE.ticket_manager.signing_posture()
+    safety_summary = {
+        "plant_name": SAFETY_GATE.policy.plant_name,
+        "vendor": SAFETY_GATE.policy.vendor,
+        "ed25519_verification_mode": (
+            f"{posture.get('algorithm', 'Ed25519')} ({'VERIFIER_READY' if posture.get('can_verify') else 'UNCONFIGURED'})"
+        ),
+    }
+    audit_chain = AuditLogger.verify_chain(AUDIT_LOGGER.log_path)
+    txs = DEPLOY_TX_MANAGER.list_transactions(limit=15)
+
+    res = generate_plc_documentation_pdf(
+        project_name=project_name,
+        blocks=eff_blocks,
+        symbols=eff_symbols,
+        plc_family=plc_family,
+        author=author,
+        revision=revision,
+        hw_validation=hw_val,
+        fat_certificate=eff_cert,
+        safety_summary=safety_summary,
+        audit_chain=audit_chain,
+        transactions=txs,
+        sections=sections,
+        document_store=PDF_DOCUMENT_STORE,
+        output_path=resolved_output,
+        include_base64=include_base64,
+        max_base64_bytes=max(4096, int(max_base64_bytes)),
+    )
+    cap_bytes = max(ACTIVE_MAX_RESPONSE_BYTES, int(max_base64_bytes * 1.45) + 4096) if include_base64 else None
+    return _mcp_json(res, tool_name="s7_export_documentation_pdf", max_bytes=cap_bytes)
 
 
 @mcp.tool(annotations=make_tool_annotations(read_only=False, idempotent=True, title="Evaluate Change Against Industrial OT Safety Gate & Mint Review Dossier"))
@@ -14222,6 +14423,7 @@ def resource_s7_workspace_status() -> str:
             "virtual_plc_mode": VIRTUAL_PLC.cpu_mode,
             "fat_certificates_count": len(FAT_GATE_LEDGER.list_certificates()),
             "rollback_transactions_count": len(DEPLOY_TX_MANAGER.list_transactions(limit=20)),
+            "generated_pdf_documents": len(PDF_DOCUMENT_STORE.list_documents(limit=50)),
             "s7_pool": runtime_client.pool.stats(),
         }
     )
@@ -14254,6 +14456,12 @@ def resource_s7_szl_event_codes() -> str:
 def resource_s7_artifact(artifact_id: str) -> str:
     """Read an offloaded STEP 7 MCP artifact by confined artifact_id (`art_<12hex>`)."""
     return ARTIFACT_STORE.read_raw(artifact_id)
+
+
+@mcp.resource("s7://documents/{doc_id}.pdf", mime_type="application/pdf")
+def resource_s7_document_pdf(doc_id: str) -> bytes:
+    """Download a generated PLC engineering documentation PDF by confined doc_id (`doc_<12hex>`)."""
+    return PDF_DOCUMENT_STORE.read_pdf_bytes(doc_id)
 
 
 @mcp.prompt()
@@ -14360,7 +14568,7 @@ def s7_discover(
     detail: str = "compact",
     limit: int = 15,
 ) -> str:
-    """Search 43 STEP 7 tools (names|compact|schema).
+    """Search 44 STEP 7 tools (names|compact|schema).
 
     Args:
         query: Search terms.
@@ -14491,12 +14699,13 @@ def s7_code_exec(
 
 
 def _register_resources_and_prompts(server: Any) -> None:
-    """Attach the 5 MCP resources and 4 MCP prompts to any constructed static surface."""
+    """Attach the 6 MCP resources (incl. binary PDF download) and 4 MCP prompts to any constructed static surface."""
     server.resource("s7://catalog/modules")(resource_s7_catalog)
     server.resource("s7://reference/iec-61131-3")(resource_s7_iec_reference)
     server.resource("s7://workspace/status")(resource_s7_workspace_status)
     server.resource("s7://reference/szl-event-codes")(resource_s7_szl_event_codes)
     server.resource("s7://artifacts/{artifact_id}")(resource_s7_artifact)
+    server.resource("s7://documents/{doc_id}.pdf", mime_type="application/pdf")(resource_s7_document_pdf)
     server.prompt()(s7_autonomous_project_pipeline)
     server.prompt()(s7_safe_commissioning_checklist)
     server.prompt()(s7_fault_triage_playbook)
@@ -14544,7 +14753,7 @@ def create_mcp_server(
     Surfaces:
       - `gateway` (default): 4 static meta-tools (<600 tokens, ~96% upfront schema reduction).
         When `enable_code_mode=True`, adds static 5th tool `s7_code_exec`.
-      - `direct`: all 43 compressed orthogonal STEP 7 tools.
+      - `direct`: all 44 compressed orthogonal STEP 7 tools.
       - `profile:authoring` | `profile:verify` | `profile:commissioning`: static role slices.
     """
     surf = (surface or "gateway").strip().lower()
@@ -14584,7 +14793,7 @@ def create_mcp_server(
     if surf == "direct":
         srv = _instantiate_mcp_server(
             "simatic-s7-classic",
-            instructions="Siemens STEP 7 Classic MCP (direct 43-tool surface, compact schemas, 4KB artifact governor).",
+            instructions="Siemens STEP 7 Classic MCP (direct 44-tool surface, compact schemas, 4KB artifact governor).",
             host=host,
             port=port,
             http_path=http_path,
@@ -14809,7 +15018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--surface",
         default=None,
-        help="Static tool surface: gateway (default, 4 tools), direct (43 tools), or profile:authoring|verify|commissioning.",
+        help="Static tool surface: gateway (default, 4 tools), direct (44 tools), or profile:authoring|verify|commissioning.",
     )
     parser.add_argument(
         "--transport",
@@ -14875,6 +15084,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_init = sub.add_parser("init-client", help="Generate drop-in MCP config for Claude Desktop, Claude Code, VS Code, Antigravity, or Codex.")
     p_init.add_argument("--client", choices=["claude-desktop", "vscode", "antigravity", "codex", "claude", "all"], default="all")
     p_init.add_argument("--writes-enabled", action="store_true", default=False)
+
+    p_pdf = sub.add_parser("export-pdf", help="Export a full vector PLC engineering documentation PDF (LAD diagrams, variables, DBs, HW, xrefs & audit).")
+    p_pdf.add_argument("--project", default="SIMATIC_Project", help="Project name stamped on cover and headers.")
+    p_pdf.add_argument("--project-dir", default=None, help="Directory containing .awl/.scl/.gr7/.sdf/.csv PLC files.")
+    p_pdf.add_argument("--output", default=None, help="Destination .pdf file path (optional; defaults to workspace docs store).")
+    p_pdf.add_argument("--plc-family", default="S7-300", help="Target Siemens PLC family (S7-300|S7-400|S7-1200|S7-1500).")
+    p_pdf.add_argument("--demo", action="store_true", default=False, help="Include built-in showcase S7-300 conveyor LAD, DB10 & symbols.")
 
     # Out-of-band Senior PLC Engineer CLI subcommands (NEVER exposed as MCP tools!)
     sub.add_parser("safety-keygen", help="Generate an asymmetric Ed25519 keypair (public key for MCP server, private key for engineer CLI).")
@@ -14945,6 +15161,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 writes_enabled=args.writes_enabled,
                 surface=ACTIVE_TOOL_SURFACE,
                 enable_code_mode=ACTIVE_CODE_MODE,
+            )
+        )
+        return 0
+
+    if args.command == "export-pdf":
+        demo_blocks = None
+        demo_syms = None
+        if args.demo:
+            demo_blocks = {
+                "OB1": (
+                    "ORGANIZATION_BLOCK OB 1\n"
+                    "VAR_TEMP\n  OB1_EV_CLASS : BYTE;\nEND_VAR\nBEGIN\n"
+                    "NETWORK\nTITLE = Main Conveyor Seal-In Start/Stop\n"
+                    "  A(\n    O I 0.0\n    O Q 0.0\n  )\n  AN I 0.1\n  A I 0.2\n  = Q 0.0\n"
+                    "NETWORK\nTITLE = Run-On Delay Timer\n"
+                    "  A Q 0.0\n  L S5T#5S\n  SD T 1\n"
+                    "NETWORK\nTITLE = Call Speed Scaler FC10\n"
+                    "  A T 1\n  CALL FC 10\n"
+                    "END_ORGANIZATION_BLOCK\n"
+                ),
+                "DB10": (
+                    "DATA_BLOCK DB 10\nSTRUCT\n"
+                    "  RunCmd : BOOL := FALSE; // Conveyor run latch\n"
+                    "  EStopOk : BOOL := TRUE; // Hardwired safety relay OK\n"
+                    "  SpeedSetpoint : INT := 1500; // RPM target\n"
+                    "  FlowRate : REAL := 12.5; // L/min\n"
+                    "END_STRUCT;\nBEGIN\nEND_DATA_BLOCK\n"
+                ),
+            }
+            demo_syms = [
+                {"symbol": "Start_PB", "address": "I 0.0", "data_type": "BOOL", "comment": "Operator start pushbutton"},
+                {"symbol": "Stop_PB", "address": "I 0.1", "data_type": "BOOL", "comment": "Normal stop pushbutton"},
+                {"symbol": "Guard_Closed", "address": "I 0.2", "data_type": "BOOL", "comment": "Safety gate closed switch"},
+                {"symbol": "Conveyor_Mtr", "address": "Q 0.0", "data_type": "BOOL", "comment": "Main conveyor contactor"},
+                {"symbol": "Run_Delay_Tmr", "address": "T 1", "data_type": "TIMER", "comment": "5s startup delay timer"},
+            ]
+        print(
+            s7_export_documentation_pdf(
+                project_name=args.project,
+                blocks=demo_blocks,
+                symbols=demo_syms,
+                project_dir=args.project_dir,
+                plc_family=args.plc_family,
+                output_path=args.output,
             )
         )
         return 0

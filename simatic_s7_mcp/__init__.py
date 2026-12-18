@@ -180,6 +180,17 @@ from .verification_studio import (
     analyze_static_safety_and_xref,
     parse_block_networks,
 )
+from .pdf_docs import (
+    DEFAULT_SECTIONS,
+    DOC_ID_RE,
+    PDFDocumentBuilder,
+    PDFDocumentStore,
+    extract_block_local_variables,
+    extract_db_or_udt_layout,
+    generate_plc_documentation_pdf,
+    normalize_symbols,
+    parse_block_for_lad_diagrams,
+)
 
 __all__ = [
     "AccessMode",
@@ -329,4 +340,13 @@ __all__ = [
     "render_human_review_dossier",
     "run_shadow_replay",
     "run_zero_hardware_demo",
+    "DEFAULT_SECTIONS",
+    "DOC_ID_RE",
+    "PDFDocumentBuilder",
+    "PDFDocumentStore",
+    "extract_block_local_variables",
+    "extract_db_or_udt_layout",
+    "generate_plc_documentation_pdf",
+    "normalize_symbols",
+    "parse_block_for_lad_diagrams",
 ]

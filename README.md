@@ -143,8 +143,19 @@ simatic-s7-mcp --transport streamable-http --host 127.0.0.1 --port 8000 --http-p
 > **Security Note:** Always keep `--host 127.0.0.1` unless placed behind an authenticated TLS reverse proxy (Nginx/Caddy/Traefik) with strict `Origin` allow-listing and OT firewall rules.
 
 ### AI-Native Docs & Reusable Agent Skill
-- **[`llms.txt`](llms.txt)** — Machine-readable index of architecture, CLI commands, 43 tools, and Siemens S7comm rules for LLMs.
-- **[`skills/simatic-s7-plc/SKILL.md`](skills/simatic-s7-plc/SKILL.md)** — Drop-in Agent Skill teaching Claude Code, Cursor, Codex, and Antigravity the fail-closed Siemens PLC engineering and commissioning loop.
+- **[`llms.txt`](llms.txt)** — Machine-readable index of architecture, CLI commands, 44 tools, 6 resources, and Siemens S7comm rules for LLMs.
+- **[`skills/simatic-s7-plc/SKILL.md`](skills/simatic-s7-plc/SKILL.md)** — Drop-in Agent Skill teaching Claude Code, Cursor, Codex, and Antigravity the fail-closed Siemens PLC engineering, commissioning, and PDF documentation workflow.
+
+### Downloadable Vector PLC Documentation PDFs (Zero Dependencies)
+AI agents can export complete, printable engineering dossiers directly as compressed PDF 1.4 documents — with **true vector graphical Ladder Diagrams (LAD/KOP)** on A4 Landscape pages, full global & local variable tables (`VAR_INPUT`/`VAR_OUTPUT`/`VAR_IN_OUT`/`VAR`/`VAR_TEMP`), Data Block & UDT exact S7 `byte.bit` offsets, Operand Cross-Reference Matrix (highlighting `DOUBLE COIL` hazards), Block Call Graph, Hardware Rack/MLFB & I/O Contract, SCL/S7-GRAPH/FBD logic, Static Safety Audit, FAT Certificate, IEC 62443 Audit Ledger (secret-redacted), native PDF Outlines/Bookmarks, and verbatim SHA-256 source code appendix:
+
+```bash
+# Generate a demo vector PLC documentation PDF immediately (zero hardware required)
+simatic-s7-mcp export-pdf --demo --output ./plc_dossier.pdf
+```
+
+- **MCP Tool:** `s7_export_documentation_pdf` (works safely in `--mode read-only` inside the confined workspace `docs/` store; also available via `s7_generate_handover_package(generate_pdf=True)`).
+- **Binary Download Resource:** `s7://documents/{doc_id}.pdf` (`mime_type="application/pdf"` returning raw PDF bytes) plus optional inline `include_base64=True`.
 
 <details>
 <summary><strong>Windows STEP 7 Classic + S7-PLCSIM COM Support (Optional)</strong></summary>
@@ -199,10 +210,10 @@ simatic-s7-mcp audit-verify
 
 ## Complete Tool, Resource & Prompt Surface
 
-By default, the server exposes a **static 4-tool Progressive Gateway** (`s7_discover`, `s7_call`, `s7_pipeline`, `s7_artifact`) over **43 orthogonal STEP 7 & S7comm tools**, **5 MCP resources**, and **4 guided prompts**. Pass `--surface direct` for all 43 tools directly or `--surface profile:authoring|verify|commissioning` for role-scoped static slices.
+By default, the server exposes a **static 4-tool Progressive Gateway** (`s7_discover`, `s7_call`, `s7_pipeline`, `s7_artifact`) over **44 orthogonal STEP 7 & S7comm tools**, **6 MCP resources**, and **4 guided prompts**. Pass `--surface direct` for all 44 tools directly or `--surface profile:authoring|verify|commissioning` for role-scoped static slices.
 
 <details>
-<summary><strong>Expand all 43 MCP Tools, 5 Resources & 4 Prompts</strong></summary>
+<summary><strong>Expand all 44 MCP Tools, 6 Resources & 4 Prompts</strong></summary>
 
 ### Industrial OT Safety Gate & Governance (3 Tools)
 - `s7_safety_evaluate_change` — Run lowered-IR static hazards, bounded safety invariant prover + fuzzer, unified diffs, and mint an immutable Change Request + Review Dossier.
@@ -221,12 +232,12 @@ By default, the server exposes a **static 4-tool Progressive Gateway** (`s7_disc
 - `s7_verify_load_project`, `s7_verify_debug` (breakpoints, stepping, coverage), `s7_verify_io_and_force` (VAT & FRCE), `s7_verify_trace` (1-scan oscilloscope & PID analytics), `s7_verify_inject_fault` (`OB80`/`82`/`86`/`100`/`121`/`122`), `s7_verify_run_fat` (SHA-256 FAT certificate)
 - `s7_plcsim_control`, `s7_plcsim_run_scenario`, `s7_run_closed_loop_sim`
 
-### Physical PLC Commissioning, Diagnostics & Historian (12 Tools)
+### Physical PLC Commissioning, Diagnostics, Historian & PDF Documentation (13 Tools)
 - `s7_plc_diagnose_connectivity` (7-stage pre-upload probe with S7-300/400/1200/1500 auto slot/TSAP discovery), `s7_plc_diagnose_faults` (`SZL 0x00A0` decoder), `s7_plc_diff_online_offline`
-- `s7_plc_read`, `s7_plc_write`, `s7_plc_cpu_control`, `s7_plc_snapshot_and_restore_db`, `s7_plc_deploy_program` (FAT gate + OT safety gate + DB actual-value preservation + watchdog auto-rollback), `s7_plc_rollback`, `s7_plc_block_ops`, `s7_collect_plc_data`, `s7_generate_handover_package`
+- `s7_plc_read`, `s7_plc_write`, `s7_plc_cpu_control`, `s7_plc_snapshot_and_restore_db`, `s7_plc_deploy_program` (FAT gate + OT safety gate + DB actual-value preservation + watchdog auto-rollback), `s7_plc_rollback`, `s7_plc_block_ops`, `s7_collect_plc_data`, `s7_generate_handover_package`, `s7_export_documentation_pdf` (pure-Python vector LAD & full PLC dossier PDF export)
 
-### MCP Resources (5) & Prompts (4)
-- **Resources:** `s7://catalog/modules`, `s7://reference/iec-61131-3`, `s7://workspace/status`, `s7://reference/szl-event-codes`, `s7://artifacts/{artifact_id}`
+### MCP Resources (6) & Prompts (4)
+- **Resources:** `s7://catalog/modules`, `s7://reference/iec-61131-3`, `s7://workspace/status`, `s7://reference/szl-event-codes`, `s7://artifacts/{artifact_id}`, `s7://documents/{doc_id}.pdf` *(binary `application/pdf`)*
 - **Prompts:** `s7_autonomous_project_pipeline`, `s7_safe_commissioning_checklist`, `s7_fault_triage_playbook`, `s7_fat_verification_loop`
 
 </details>
@@ -241,8 +252,8 @@ Large MCP servers often waste 13,000+ context tokens on upfront tool schemas. `s
 | :--- | :---: | :---: | :---: |
 | `gateway` *(default)* | 4 | **513 tokens** *(incl. `Args:` docs)* | **96.2%** |
 | `gateway` + `--enable-code-mode` | 5 | **612 tokens** | **95.5%** |
-| `profile:authoring` / `verify` / `commissioning` | 14–18 | 1,848–2,898 tokens | 79–86% |
-| `direct` | 43 | 6,127 tokens | 55.1% |
+| `profile:authoring` / `verify` / `commissioning` | 14–18 | 1,844–2,862 tokens | 79–86% |
+| `direct` | 44 | 6,285 tokens | 54.0% |
 
 Verify locally with `simatic-s7-mcp token-audit`.
 

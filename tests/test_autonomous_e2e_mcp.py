@@ -45,9 +45,11 @@ class TestPurePythonHeadlessSurface(unittest.TestCase):
                         elif dec.func.attr == "prompt":
                             prompts.append(node.name)
 
-        self.assertEqual(len(tools), 43, f"Expected exactly 43 tools, got {len(tools)}: {tools}")
-        self.assertEqual(len(resources), 5, f"Expected exactly 5 resources, got {len(resources)}: {resources}")
+        self.assertEqual(len(tools), 44, f"Expected exactly 44 tools, got {len(tools)}: {tools}")
+        self.assertEqual(len(resources), 6, f"Expected exactly 6 resources, got {len(resources)}: {resources}")
         self.assertEqual(len(prompts), 4, f"Expected exactly 4 prompts, got {len(prompts)}: {prompts}")
+        self.assertIn("s7_export_documentation_pdf", tools)
+        self.assertIn("resource_s7_document_pdf", resources)
 
         # Verify SZL resource content
         szl_res = json.loads(srv.resource_s7_szl_event_codes())

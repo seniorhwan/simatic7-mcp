@@ -567,7 +567,7 @@ class TestPhysicalPLCTCPTransferEndToEnd(unittest.TestCase):
                 all_names.update(t.name for t in tool_mgr.list_tools())
             else:
                 all_names.update(getattr(server_obj, "_tools", {}).keys())
-        self.assertEqual(len(all_names), 47)
+        self.assertEqual(len(all_names), 48)
 
         for name in sorted(all_names):
             fn = getattr(srv, name)
