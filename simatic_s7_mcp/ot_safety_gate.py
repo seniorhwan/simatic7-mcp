@@ -2064,7 +2064,7 @@ class ApprovalTicketManager:
             except Exception:
                 try:
                     conn.execute("ROLLBACK;")
-                except Exception:
+                except sqlite3.Error:
                     pass
                 raise
             finally:
@@ -2104,8 +2104,15 @@ class ApprovalTicketManager:
             try:
                 spad = "=" * ((4 - len(sig_part) % 4) % 4)
                 sig_bytes = base64.urlsafe_b64decode(sig_part + spad)
+                canonical_sig = base64.urlsafe_b64encode(sig_bytes).decode("ascii").rstrip("=")
             except Exception:
                 return {"allowed": False, "reason": "invalid_signature", "message": "Malformed Ed25519 signature encoding."}
+            if len(sig_bytes) != 64 or not hmac.compare_digest(sig_part, canonical_sig):
+                return {
+                    "allowed": False,
+                    "reason": "invalid_signature",
+                    "message": "Non-canonical or invalid Ed25519 signature encoding (possible tampering).",
+                }
             if not ed25519_verify(payload_b64.encode("ascii"), sig_bytes, pub_bytes):
                 return {
                     "allowed": False,
@@ -2139,7 +2146,11 @@ class ApprovalTicketManager:
 
         try:
             pad = "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64 + pad).decode("utf-8"))
+            payload_raw = base64.urlsafe_b64decode(payload_b64 + pad)
+            canonical_payload_b64 = base64.urlsafe_b64encode(payload_raw).decode("ascii").rstrip("=")
+            if not hmac.compare_digest(payload_b64, canonical_payload_b64):
+                return {"allowed": False, "reason": "corrupt_payload", "message": "Non-canonical approval ticket payload encoding."}
+            payload = json.loads(payload_raw.decode("utf-8"))
         except Exception:
             return {"allowed": False, "reason": "corrupt_payload", "message": "Approval ticket payload could not be decoded."}
 
@@ -2254,7 +2265,7 @@ class ApprovalTicketManager:
                 if conn is not None:
                     try:
                         conn.execute("ROLLBACK;")
-                    except Exception:
+                    except sqlite3.Error:
                         pass
                 # FAIL CLOSED: corrupt or inaccessible ticket ledger MUST block actuation!
                 return {
@@ -2269,7 +2280,7 @@ class ApprovalTicketManager:
                 if conn is not None:
                     try:
                         conn.close()
-                    except Exception:
+                    except sqlite3.Error:
                         pass
 
         return {

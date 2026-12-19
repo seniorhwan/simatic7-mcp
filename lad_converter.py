@@ -591,6 +591,26 @@ def evaluate_stl_rlo(insts: List[Tuple[str, str]], env: Dict[str, bool]) -> bool
                 or_acc = False
             rlo = not rlo
 
+    while stack:
+        open_op, saved_rlo, saved_or_acc, saved_fc = stack.pop()
+        inner = or_acc or rlo
+        if open_op in ("AN(", "ON(", "XN("):
+            inner = not inner
+        if open_op in ("A(", "AN("):
+            rlo = inner if not saved_fc else (saved_rlo and inner)
+            or_acc = saved_or_acc
+            fc = True
+        elif open_op in ("X(", "XN("):
+            base = saved_or_acc or saved_rlo
+            rlo = inner if not saved_fc else (base != inner)
+            or_acc = False
+            fc = True
+        else:
+            base = saved_or_acc or saved_rlo
+            rlo = inner if not saved_fc else (base or inner)
+            or_acc = False
+            fc = True
+
     return or_acc or rlo
 
 
@@ -655,6 +675,17 @@ def _normalize_contacts(
     """
     if not contacts:
         return []
+    # Leave malformed / unbalanced parenthesis sequences untouched rather than crashing
+    depth = 0
+    for op, _ in _pregroup_comparators(contacts):
+        if op in ("A(", "AN(", "O(", "ON(", "X(", "XN("):
+            depth += 1
+        elif op == ")":
+            depth -= 1
+            if depth < 0:
+                return contacts
+    if depth != 0:
+        return contacts
     ast = parse_boolean_ast(contacts)
     if ast is None:
         return contacts

@@ -6,7 +6,7 @@ const HOST = process.env.HOST || "0.0.0.0";
 const STATUS_PAYLOAD = {
   ok: true,
   service: "simatic-s7-classic-mcp",
-  version: "3.0.0",
+  version: "3.2.0",
   mode: "headless-python-mcp",
   ui_removed: true,
   entrypoint: "python3 simatic_s7_mcp_server.py --mode read-write",

@@ -23,6 +23,7 @@ import base64
 import datetime
 import hashlib
 import json
+import logging
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -32,6 +33,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .contracts import compute_content_hash
 from .iec_languages import compute_s7_struct_layout
 from .verification_studio import analyze_static_safety_and_xref
+
+logger = logging.getLogger("simatic_s7_mcp.pdf_docs")
 
 try:
     import lad_converter as _lad
@@ -1500,8 +1503,8 @@ def generate_plc_documentation_pdf(
                             "lad_render_ratio_pct": float(blk_audit.get("lad_render_ratio_pct", 0.0)),
                             "rules": rules_hit,
                         })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("LAD renderability audit failed for %s: %s", bname, exc)
             nets = parse_block_for_lad_diagrams(bname, src)
             if nets:
                 lad_blocks.append((bname, nets))

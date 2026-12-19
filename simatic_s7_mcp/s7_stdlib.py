@@ -15,9 +15,12 @@ disturbance rejection across hundreds of scan cycles with quantitative control m
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("simatic_s7_mcp.s7_stdlib")
 
 
 # ---------------------------------------------------------------------------
@@ -296,8 +299,8 @@ def _sync_instance_db(plc: Any, instance_db: Optional[int], values: Dict[str, An
             addr, ftype = fmap[ku]
             try:
                 plc.write_address(addr, v, data_type=ftype)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Skipping instance DB%s write for %s (%s): %s", instance_db, addr, ftype, exc)
 
 
 def execute_stdlib_block(

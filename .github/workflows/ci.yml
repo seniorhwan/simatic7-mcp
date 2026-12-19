@@ -30,8 +30,12 @@ jobs:
 
       - name: Lint with flake8
         run: |
-          flake8 simatic_s7_mcp_server.py lad_converter.py simatic_s7_mcp tests --select=E9,F401,F63,F7,F82 --show-source --statistics
+          flake8 simatic_s7_mcp_server.py lad_converter.py simatic_s7_mcp tests scripts --select=E9,F401,F63,F7,F82 --show-source --statistics
 
-      - name: Run unit test suite
+      - name: Run full verification pyramid
         run: |
-          pytest -v
+          if [ "${{ matrix.python-version }}" = "3.11" ]; then
+            python scripts/verify.py --with-build
+          else
+            python scripts/verify.py
+          fi

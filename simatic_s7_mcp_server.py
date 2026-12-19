@@ -15320,15 +15320,30 @@ def run_mcp_server(
     run_kwargs: Dict[str, Any] = {}
     if has_var_kw or "transport" in params:
         run_kwargs["transport"] = "streamable-http"
-    for k, v in (
+    http_candidates = (
         ("host", host),
         ("port", int(port)),
         ("streamable_http_path", norm_path),
         ("path", norm_path),
         ("stateless_http", bool(stateless_http)),
-    ):
+    )
+    run_http_async = getattr(server, "run_streamable_http_async", None)
+    async_params: Dict[str, Any] = {}
+    if callable(run_http_async):
+        try:
+            async_params = dict(inspect.signature(run_http_async).parameters)
+        except Exception:
+            async_params = {}
+
+    for k, v in http_candidates:
         if k in params:
             run_kwargs[k] = v
+        elif has_var_kw:
+            if async_params:
+                if k in async_params:
+                    run_kwargs[k] = v
+            elif k != "path":
+                run_kwargs[k] = v
     run_fn(**run_kwargs)
 
 

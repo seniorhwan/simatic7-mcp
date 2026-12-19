@@ -1607,7 +1607,7 @@ class SiemensVerificationSession:
                     elif isinstance(v, dict) and v.get("address"):
                         out[k.strip()] = (_canon_addr(str(v["address"])), v.get("data_type"))
                 return out
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             pass
         for ln in text.splitlines():
             clean = ln.split("//", 1)[0].strip()

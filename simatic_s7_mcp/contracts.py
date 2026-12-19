@@ -260,11 +260,11 @@ class AuditLogger:
                     try:
                         if _fcntl is not None:
                             _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
-                    except Exception:
+                    except OSError:
                         pass
                     try:
                         lock_fh.close()
-                    except Exception:
+                    except OSError:
                         pass
 
     @classmethod

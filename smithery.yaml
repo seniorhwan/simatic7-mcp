@@ -12,7 +12,7 @@ startCommand:
         type: string
         enum: ["gateway", "direct", "profile:authoring", "profile:verify", "profile:commissioning"]
         default: "gateway"
-        description: "Static tool surface (default 4-tool gateway uses ~396 tokens)."
+        description: "Static tool surface (default 4-tool gateway uses ~513 tokens)."
       writesEnabled:
         type: boolean
         default: false

@@ -586,7 +586,12 @@ class FatGateLedger:
             }
 
         try:
-            issued_dt = datetime.datetime.fromisoformat(str(cert["issued_utc"]))
+            raw_ts = str(cert.get("issued_utc") or "").strip()
+            if not raw_ts:
+                raise ValueError("missing issued_utc")
+            issued_dt = datetime.datetime.fromisoformat(raw_ts)
+            if issued_dt.tzinfo is None:
+                issued_dt = issued_dt.replace(tzinfo=datetime.timezone.utc)
             age_h = (datetime.datetime.now(datetime.timezone.utc) - issued_dt).total_seconds() / 3600.0
             if age_h > max_age_hours:
                 return {
@@ -595,8 +600,13 @@ class FatGateLedger:
                     "message": f"FAT certificate is {age_h:.1f}h old (limit {max_age_hours}h). Re-run s7_verify_run_fat.",
                     "certificate": cert,
                 }
-        except Exception:
-            pass
+        except (ValueError, TypeError, OverflowError) as exc:
+            return {
+                "allowed": False,
+                "reason": "certificate_timestamp_invalid",
+                "message": f"FAT certificate timestamp is missing or invalid ({exc}); refusing deploy gate (fail-closed).",
+                "certificate": cert,
+            }
 
         return {
             "allowed": True,

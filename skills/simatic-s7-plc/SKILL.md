@@ -73,3 +73,13 @@ When the user asks to **document a PLC program** or **download a PDF** with ladd
    - If the client cannot fetch binary resources and needs inline transfer, re-run with `include_base64=true` (guarded by `max_base64_bytes`, default `262144`).
    - You can also pass `generate_pdf=true` to `s7_generate_handover_package` to emit Markdown, JSON, and PDF together.
 
+## 6. Repository Self-Verification
+
+When modifying `simatic7-mcp` itself, run the single hard gate before finishing:
+
+```bash
+python scripts/verify.py --with-build
+```
+
+This runs syntax checks, `flake8` (including `F401`), `scripts/check_invariants.py` (cross-module signatures, manifest sync, token ceilings, silent-exception ratchet), unit + seeded property-based fuzz tests, live `stdio` & Streamable HTTP MCP E2E tests, CLI smoke checks (`doctor`, `token-audit`, `export-pdf --demo`), and package build validation.
+

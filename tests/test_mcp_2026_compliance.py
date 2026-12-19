@@ -128,6 +128,29 @@ class TestMCP2026Compliance(unittest.TestCase):
         self.assertEqual(s1.settings.streamable_http_path, "/mcp")
         self.assertTrue(s1.settings.stateless_http)
 
+        # Real MCP SDK v2.3.0 signature: run(transport="stdio", **kwargs) -> run_streamable_http_async(*, ...)
+        kw_calls = []
+
+        class MockV2KwargsServer:
+            async def run_streamable_http_async(
+                self,
+                *,
+                host="127.0.0.1",
+                port=8000,
+                streamable_http_path="/mcp",
+                stateless_http=False,
+            ):
+                return None
+
+            def run(self, transport="stdio", **kwargs):
+                kw_calls.append((transport, kwargs))
+
+        srv.run_mcp_server(MockV2KwargsServer(), transport="streamable-http", host="127.0.0.1", port=49123, http_path="/mcp")
+        self.assertEqual(
+            kw_calls,
+            [("streamable-http", {"host": "127.0.0.1", "port": 49123, "streamable_http_path": "/mcp", "stateless_http": True})],
+        )
+
         with self.assertRaises(ValueError):
             srv.run_mcp_server(MockV2Server(), transport="sse-deprecated")
 
