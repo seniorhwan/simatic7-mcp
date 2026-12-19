@@ -1351,6 +1351,8 @@ class PDFDocumentStore:
                 target.mkdir(parents=True, exist_ok=True)
                 target = target / f"{safe}_documentation.pdf"
             else:
+                if target.is_dir():
+                    raise ValueError(f"Output PDF path '{target}' is an existing directory.")
                 target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(pdf_bytes)
             saved_path = target

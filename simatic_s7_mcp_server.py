@@ -14554,7 +14554,7 @@ def s7_export_documentation_pdf(
         "plant_name": SAFETY_GATE.policy.plant_name,
         "vendor": SAFETY_GATE.policy.vendor,
         "ed25519_verification_mode": (
-            f"{posture.get('algorithm', 'Ed25519')} ({'VERIFIER_READY' if posture.get('can_verify') else 'UNCONFIGURED'})"
+            f"{posture.get('mode', 'unconfigured')} ({'VERIFIER_READY' if posture.get('can_verify') else 'UNCONFIGURED'})"
         ),
     }
     audit_chain = AuditLogger.verify_chain(AUDIT_LOGGER.log_path)
@@ -14576,19 +14576,32 @@ def s7_export_documentation_pdf(
         document_store=PDF_DOCUMENT_STORE,
         output_path=resolved_output,
         include_base64=include_base64,
-        max_base64_bytes=max(4096, int(max_base64_bytes)),
+        max_base64_bytes=max(4096, min(int(max_base64_bytes), 10_485_760)),
     )
 
     if per_block_pdfs and eff_blocks:
         per_block_exports: List[Dict[str, Any]] = []
         per_block_sections = ["cover", "variables", "data_blocks", "ladder", "scl_graph", "source_appendix"]
+        docs_root = PDF_DOCUMENT_STORE.root
         for bname, bsrc in sorted(eff_blocks.items(), key=lambda kv: _block_dependency_sort_key(kv[0])):
+            safe_bname = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(bname)).strip("._") or "block"
             blk_out: Optional[Path] = None
             if resolved_output is not None:
                 if resolved_output.suffix.lower() == ".pdf":
-                    blk_out = resolved_output.parent / f"{resolved_output.stem}_{bname}.pdf"
+                    cand_blk = (resolved_output.parent / f"{resolved_output.stem}_{safe_bname}.pdf").resolve()
                 else:
-                    blk_out = resolved_output / f"{bname}.pdf"
+                    cand_blk = (resolved_output / f"{safe_bname}.pdf").resolve()
+                base_dir = resolved_output.parent if resolved_output.suffix.lower() == ".pdf" else resolved_output
+                try:
+                    cand_blk.relative_to(base_dir.resolve())
+                except ValueError:
+                    continue
+                if ACTIVE_ACCESS_MODE == AccessMode.READ_ONLY:
+                    try:
+                        cand_blk.relative_to(docs_root)
+                    except ValueError:
+                        continue
+                blk_out = cand_blk
             blk_res = generate_plc_documentation_pdf(
                 project_name=f"{project_name}_{bname}",
                 blocks={bname: bsrc},

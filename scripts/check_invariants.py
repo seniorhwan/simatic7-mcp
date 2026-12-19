@@ -107,7 +107,9 @@ def check_silent_except_ratchet(root: Path = REPO_ROOT) -> Tuple[List[str], Dict
         n_silent = 0
         for node in ast.walk(tree):
             if isinstance(node, ast.ExceptHandler):
-                is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id == "Exception")
+                is_broad = node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                )
                 if is_broad and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
                     n_silent += 1
         if n_silent:

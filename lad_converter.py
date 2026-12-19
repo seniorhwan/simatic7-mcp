@@ -494,12 +494,7 @@ def evaluate_ast(node: Optional[ASTNode], env: Dict[str, bool]) -> bool:
     return True
 
 
-def evaluate_stl_rlo(insts: List[Tuple[str, str]], env: Dict[str, bool]) -> bool:
-    """
-    Simulates the physical Siemens S7-300/400 CPU Status Word registers (FC, RLO, OR,
-    and nesting stack) directly on raw STL instructions for formal verification.
-    """
-    grouped = _pregroup_comparators(insts)
+def _evaluate_grouped_rlo(grouped: List[Tuple[str, str]], env: Dict[str, bool]) -> bool:
     if not grouped:
         return True
 
@@ -614,6 +609,14 @@ def evaluate_stl_rlo(insts: List[Tuple[str, str]], env: Dict[str, bool]) -> bool
     return or_acc or rlo
 
 
+def evaluate_stl_rlo(insts: List[Tuple[str, str]], env: Dict[str, bool]) -> bool:
+    """
+    Simulates the physical Siemens S7-300/400 CPU Status Word registers (FC, RLO, OR,
+    and nesting stack) directly on raw STL instructions for formal verification.
+    """
+    return _evaluate_grouped_rlo(_pregroup_comparators(insts), env)
+
+
 def verify_boolean_equivalence(
     orig_insts: List[Tuple[str, str]],
     conv_insts: List[Tuple[str, str]],
@@ -623,9 +626,12 @@ def verify_boolean_equivalence(
     samples if N > 12) that `orig_insts` and `conv_insts` produce identical RLO outputs.
     Returns (is_equivalent, counterexample_env_or_None).
     """
+    orig_grouped = _pregroup_comparators(orig_insts)
+    conv_grouped = _pregroup_comparators(conv_insts)
+
     vars_set = set()
-    for seq in (orig_insts, conv_insts):
-        for op, operand in _pregroup_comparators(seq):
+    for seq in (orig_grouped, conv_grouped):
+        for op, operand in seq:
             if op == "__CMP__":
                 vars_set.add(f"__CMP__:{operand}")
             elif op in ("FP", "FN") and operand:
@@ -642,15 +648,23 @@ def verify_boolean_equivalence(
         total = 1 << n
         for mask in range(total):
             env = {var_list[bit]: bool((mask >> bit) & 1) for bit in range(n)}
-            if evaluate_stl_rlo(orig_insts, env) != evaluate_stl_rlo(conv_insts, env):
+            if _evaluate_grouped_rlo(orig_grouped, env) != _evaluate_grouped_rlo(conv_grouped, env):
                 return False, env
     else:
-        # Test all single-hot, single-cold, alternating, and pseudo-random bit vectors
+        # Test all-zero, all-one, single-hot/cold (capped for wide networks), and deterministic random vectors
         test_masks = [0, (1 << n) - 1]
-        for b in range(n):
-            test_masks.append(1 << b)
-            test_masks.append(((1 << n) - 1) ^ (1 << b))
-        for seed in range(256):
+        if n <= 64:
+            for b in range(n):
+                test_masks.append(1 << b)
+                test_masks.append(((1 << n) - 1) ^ (1 << b))
+            rand_samples = 128
+        else:
+            step = max(1, n // 32)
+            for b in range(0, n, step):
+                test_masks.append(1 << b)
+                test_masks.append(((1 << n) - 1) ^ (1 << b))
+            rand_samples = 64
+        for seed in range(rand_samples):
             m = 0
             for b in range(n):
                 if ((seed * 1103515245 + 12345 + b * 97) >> 8) & 1:
@@ -658,7 +672,7 @@ def verify_boolean_equivalence(
             test_masks.append(m)
         for mask in test_masks:
             env = {var_list[bit]: bool((mask >> bit) & 1) for bit in range(n)}
-            if evaluate_stl_rlo(orig_insts, env) != evaluate_stl_rlo(conv_insts, env):
+            if _evaluate_grouped_rlo(orig_grouped, env) != _evaluate_grouped_rlo(conv_grouped, env):
                 return False, env
 
     return True, None

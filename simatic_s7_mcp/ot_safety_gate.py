@@ -164,6 +164,9 @@ def _decode_ed25519_key(key: Union[str, bytes], expected_len: int = 32) -> bytes
         else:
             pad = "=" * ((4 - len(s) % 4) % 4)
             raw = base64.urlsafe_b64decode(s + pad)
+            canonical_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+            if s.rstrip("=") != canonical_b64:
+                raise ValueError("Non-canonical base64url Ed25519 key encoding.")
     if len(raw) != expected_len:
         raise ValueError(f"Invalid Ed25519 key length: expected {expected_len} bytes, got {len(raw)}.")
     return raw
@@ -222,6 +225,9 @@ def ed25519_verify(message: bytes, signature: bytes, public_key: Union[str, byte
         if s >= _ED25519_L:
             return False
         a_pt = _ed_decodepoint(pub_bytes)
+        # Reject identity and small-order public keys (order dividing cofactor 8)
+        if _ed_equal(a_pt, _ED25519_ID) or _ed_equal(_ed_scalarmult(a_pt, 8), _ED25519_ID):
+            return False
         r_pt = _ed_decodepoint(r_bytes)
         k = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + message).digest(), "little") % _ED25519_L
         lhs = _ed_scalarmult(_ED25519_B, s)
@@ -2154,15 +2160,27 @@ class ApprovalTicketManager:
         except Exception:
             return {"allowed": False, "reason": "corrupt_payload", "message": "Approval ticket payload could not be decoded."}
 
-        # Expiry check
+        # Expiry & bounded TTL / clock-skew check
         try:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
             exp_dt = datetime.datetime.fromisoformat(str(payload.get("expires_at")))
-            if datetime.datetime.now(datetime.timezone.utc) > exp_dt:
+            if exp_dt.tzinfo is None:
+                return {"allowed": False, "reason": "invalid_expiry", "message": "Ticket expires_at must include timezone."}
+            if now_utc > exp_dt:
                 return {
                     "allowed": False,
                     "reason": "ticket_expired",
                     "message": f"Approval ticket '{payload.get('ticket_id')}' expired at {payload.get('expires_at')}.",
                 }
+            issued_raw = payload.get("issued_at")
+            if issued_raw is not None:
+                iss_dt = datetime.datetime.fromisoformat(str(issued_raw))
+                if iss_dt.tzinfo is None:
+                    return {"allowed": False, "reason": "invalid_expiry", "message": "Ticket issued_at must include timezone."}
+                if iss_dt > now_utc + datetime.timedelta(minutes=5):
+                    return {"allowed": False, "reason": "ticket_not_yet_valid", "message": "Ticket issued_at is too far in the future."}
+                if (exp_dt - iss_dt) > datetime.timedelta(minutes=480, seconds=5):
+                    return {"allowed": False, "reason": "ticket_ttl_exceeded", "message": "Ticket TTL exceeds maximum allowed 480 minutes."}
         except Exception:
             return {"allowed": False, "reason": "invalid_expiry", "message": "Approval ticket expiration timestamp invalid."}
 
@@ -2197,20 +2215,24 @@ class ApprovalTicketManager:
                     ),
                 }
 
-        # Optional per-block MC7/source hash check
+        # Optional per-block MC7/source hash check (normalized keys)
         if expected_block_hashes:
-            allowed_hashes = payload.get("block_hashes") or {}
-            if allowed_hashes != {"*": "*"}:
+            raw_allowed = payload.get("block_hashes") or {}
+            if raw_allowed != {"*": "*"}:
+                allowed_norm = {re.sub(r"\s+", "", str(k).upper()): str(v) for k, v in raw_allowed.items()}
                 for bname, bhash in expected_block_hashes.items():
-                    if bname not in allowed_hashes or not hmac.compare_digest(str(allowed_hashes[bname]), str(bhash)):
+                    bn = re.sub(r"\s+", "", str(bname).upper())
+                    if bn not in allowed_norm or not hmac.compare_digest(allowed_norm[bn], str(bhash)):
                         return {
                             "allowed": False,
                             "reason": "block_hash_mismatch",
                             "message": f"Block '{bname}' was not signed or its hash changed after human approval.",
                         }
 
-        ticket_id = str(payload.get("ticket_id") or "")
-        nonce = str(payload.get("nonce") or "")
+        ticket_id = str(payload.get("ticket_id") or "").strip()
+        nonce = str(payload.get("nonce") or "").strip()
+        if not ticket_id:
+            return {"allowed": False, "reason": "missing_ticket_id", "message": "Approval ticket missing ticket_id."}
         if not nonce:
             return {"allowed": False, "reason": "missing_nonce", "message": "Approval ticket missing replay-protection nonce."}
 

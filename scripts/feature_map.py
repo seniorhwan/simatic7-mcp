@@ -15,6 +15,7 @@ Exits non-zero if any registered surface capability is unmapped or broken.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -26,11 +27,43 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def _load_test_corpus(root: Path) -> str:
-    chunks: List[str] = []
+def _load_test_code_tokens(root: Path) -> Dict[str, Set[str]]:
+    """Extract real executable code string literals and identifiers via AST (ignores comments & docstrings)."""
+    string_literals: Set[str] = set()
+    identifiers: Set[str] = set()
     for p in sorted((root / "tests").glob("*.py")):
-        chunks.append(p.read_text(encoding="utf-8", errors="ignore"))
-    return "\n".join(chunks)
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src, filename=str(p))
+        docstring_ids: Set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant):
+                    if isinstance(node.body[0].value.value, str):
+                        docstring_ids.add(id(node.body[0].value))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_ids:
+                string_literals.add(node.value)
+            elif isinstance(node, ast.Name):
+                identifiers.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                identifiers.add(node.attr)
+            elif isinstance(node, ast.FunctionDef):
+                identifiers.add(node.name)
+    return {"strings": string_literals, "idents": identifiers}
+
+
+def _token_in_code(needle: str, tokens: Dict[str, Set[str]], *, exact_ident: bool = True) -> bool:
+    if exact_ident and needle in tokens["idents"]:
+        return True
+    for s in tokens["strings"]:
+        if needle == s:
+            return True
+        if exact_ident:
+            if re.search(rf"\b{re.escape(needle)}\b", s):
+                return True
+        elif needle in s:
+            return True
+    return False
 
 
 def _extract_registered_surface(srv: Any) -> Dict[str, List[str]]:
@@ -56,7 +89,7 @@ def build_feature_map(root: Path = REPO_ROOT) -> Dict[str, Any]:
     import simatic_s7_mcp_server as srv
 
     surface = _extract_registered_surface(srv)
-    corpus = _load_test_corpus(root)
+    tokens = _load_test_code_tokens(root)
     catalog_names = set(srv.TOOL_CATALOG.names)
     live_tools = set(surface["tools"])
 
@@ -89,8 +122,8 @@ def build_feature_map(root: Path = REPO_ROOT) -> Dict[str, Any]:
         if not disc_ok:
             undiscoverable_tools.append(name)
 
-        # 3. Test reference check
-        in_tests = bool(re.search(rf"\b{re.escape(name)}\b", corpus))
+        # 3. Real AST code reference check (comments & docstrings excluded)
+        in_tests = _token_in_code(name, tokens, exact_ident=True)
         if not in_tests:
             unverified_tools.append(name)
 
@@ -107,7 +140,7 @@ def build_feature_map(root: Path = REPO_ROOT) -> Dict[str, Any]:
     unverified_resources: List[str] = []
     for uri in surface["resources"]:
         stem = uri.split("{", 1)[0]
-        in_tests = (uri in corpus) or (stem in corpus)
+        in_tests = _token_in_code(uri, tokens, exact_ident=False) or _token_in_code(stem, tokens, exact_ident=False)
         if not in_tests:
             unverified_resources.append(uri)
         resource_entries.append({
@@ -119,7 +152,7 @@ def build_feature_map(root: Path = REPO_ROOT) -> Dict[str, Any]:
     prompt_entries: List[Dict[str, Any]] = []
     unverified_prompts: List[str] = []
     for pname in surface["prompts"]:
-        in_tests = bool(re.search(rf"\b{re.escape(pname)}\b", corpus))
+        in_tests = _token_in_code(pname, tokens, exact_ident=True)
         if not in_tests:
             unverified_prompts.append(pname)
         prompt_entries.append({

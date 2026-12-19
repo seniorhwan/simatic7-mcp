@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import json
 import re
 import struct
@@ -582,6 +583,25 @@ class FatGateLedger:
                     f"FAT certificate '{cert.get('certificate_id')}' status is FAIL "
                     f"({cert.get('failed_scenarios')} failed scenarios, {cert.get('blocking_audit_errors')} blocking audit errors)."
                 ),
+                "certificate": cert,
+            }
+
+        # Verify cryptographic SHA-256 certificate_hash binding so edited JSON cannot bypass FAT gate
+        recorded_hash = str(cert.get("certificate_hash") or "").strip()
+        if not recorded_hash:
+            return {
+                "allowed": False,
+                "reason": "certificate_hash_missing",
+                "message": "FAT certificate is missing its SHA-256 certificate_hash; refusing deploy gate (fail-closed).",
+                "certificate": cert,
+            }
+        cert_body = {k: v for k, v in cert.items() if k != "certificate_hash"}
+        expected_hash = compute_content_hash("fatcert", json.dumps(cert_body, sort_keys=True, default=str))
+        if not hmac.compare_digest(recorded_hash, expected_hash):
+            return {
+                "allowed": False,
+                "reason": "certificate_hash_mismatch",
+                "message": "FAT certificate hash verification FAILED (possible tampering or corruption); refusing deploy gate.",
                 "certificate": cert,
             }
 

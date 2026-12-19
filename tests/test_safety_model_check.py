@@ -241,6 +241,8 @@ class TestOTSafetyGateModelCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ledger = FatGateLedger(Path(td) / "fat_gates")
             fp = "a" * 64
+            from simatic_s7_mcp.contracts import compute_content_hash
+
             for bad_ts in ("", "not-a-timestamp", "2020-01-01T00:00:00+00:00"):
                 cert = {
                     "certificate_id": "fat_bad",
@@ -251,6 +253,7 @@ class TestOTSafetyGateModelCheck(unittest.TestCase):
                     "passed_scenarios": 1,
                     "total_scenarios": 1,
                 }
+                cert["certificate_hash"] = compute_content_hash("fatcert", json.dumps(cert, sort_keys=True, default=str))
                 cert_path = ledger.ledger_dir / f"{fp}.json"
                 cert_path.write_text(json.dumps(cert), encoding="utf-8")
                 res = ledger.verify_gate(fp, max_age_hours=24.0)

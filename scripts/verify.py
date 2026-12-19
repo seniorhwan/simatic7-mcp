@@ -199,17 +199,22 @@ def main() -> int:
                     with zipfile.ZipFile(wheels[0], "r") as zf:
                         zf.extractall(unpack_dir)
                     whl_pdf = Path(wd) / "whl_demo.pdf"
-                    smoke_code = (
-                        f"import sys; sys.path.insert(0, {str(unpack_dir)!r}); "
-                        "import simatic_s7_mcp_server as s; "
-                        "from pathlib import Path; "
-                        f"s.main(['doctor']); "
-                        f"rc = s.main(['export-pdf', '--demo', '--output', {str(whl_pdf)!r}]); "
-                        f"assert rc in (0, None), rc; "
-                        f"b = Path({str(whl_pdf)!r}).read_bytes(); "
-                        "assert b.startswith(b'%PDF-1.4') and b.rstrip().endswith(b'%%EOF'); "
-                        "print(f'wheel smoke OK ({len(b)} bytes)')"
-                    )
+                    smoke_code = "\n".join([
+                        "import sys",
+                        "from pathlib import Path",
+                        f"ud = Path({str(unpack_dir)!r}).resolve()",
+                        "sys.path.insert(0, str(ud))",
+                        "import simatic_s7_mcp_server as s, lad_converter as lc, simatic_s7_mcp as pkg",
+                        "for m in (s, lc, pkg):",
+                        "    mp = Path(m.__file__).resolve()",
+                        "    assert mp.is_relative_to(ud), f'Wheel isolation breach: {m.__name__} loaded from {mp}'",
+                        "s.main(['doctor'])",
+                        f"rc = s.main(['export-pdf', '--demo', '--output', {str(whl_pdf)!r}])",
+                        "assert rc in (0, None), rc",
+                        f"b = Path({str(whl_pdf)!r}).read_bytes()",
+                        "assert b.startswith(b'%PDF-1.4') and b.rstrip().endswith(b'%%EOF')",
+                        "print(f'isolated wheel smoke OK ({len(b)} bytes)')",
+                    ])
                     # Run with cwd=wd and -I/-P-style isolation excluding repo root
                     smoke_env = {k: v for k, v in __import__("os").environ.items() if k != "PYTHONPATH"}
                     t0 = time.perf_counter()

@@ -25,21 +25,21 @@ class TestFeatureMapFullCoverage(unittest.TestCase):
         return json.loads(raw) if isinstance(raw, str) else raw
 
     def test_all_four_static_mcp_resources_return_valid_payloads(self) -> None:
-        # s7://catalog/modules
-        cat = srv.resource_s7_catalog()
-        self.assertTrue(isinstance(cat, str) and len(cat) > 50, "Empty s7://catalog/modules")
+        resource_handlers = {
+            "s7://catalog/modules": srv.resource_s7_catalog,
+            "s7://reference/iec-61131-3": srv.resource_s7_iec_reference,
+            "s7://reference/szl-event-codes": srv.resource_s7_szl_event_codes,
+            "s7://workspace/status": srv.resource_s7_workspace_status,
+        }
+        payloads = {uri: fn() for uri, fn in resource_handlers.items()}
+        self.assertTrue(len(payloads["s7://catalog/modules"]) > 50)
+        self.assertTrue(len(payloads["s7://reference/iec-61131-3"]) > 50)
 
-        # s7://reference/iec-61131-3
-        iec = srv.resource_s7_iec_reference()
-        self.assertTrue(isinstance(iec, str) and len(iec) > 50, "Empty s7://reference/iec-61131-3")
-
-        # s7://reference/szl-event-codes
-        szl = json.loads(srv.resource_s7_szl_event_codes())
+        szl = json.loads(payloads["s7://reference/szl-event-codes"])
         self.assertEqual(szl.get("szl_id"), "0x00A0")
         self.assertGreater(szl.get("count", 0), 0)
 
-        # s7://workspace/status
-        ws = json.loads(srv.resource_s7_workspace_status())
+        ws = json.loads(payloads["s7://workspace/status"])
         self.assertIn("access_mode", ws)
         self.assertIn("tool_surface", ws)
         self.assertIn("generated_pdf_documents", ws)
